@@ -1,86 +1,61 @@
 ---
 name: singularity-sync
-description: "SingularityApp (REST API v2): сделка=проект, этап=колонка канбана, срок=задача, факт=заметка. Токен из env SINGULARITY_TOKEN."
+description: "SingularityApp через нативный MCP: сделка=проект, этап=колонка канбана, срок=задача, факт=заметка. Токен SINGULARITY_TOKEN (auth MCP)."
 ---
 
-# Синхронизация со SingularityApp
+# Синхронизация со SingularityApp (MCP-first)
 
-Ведёт сделки/объекты в SingularityApp (личный планировщик). Каждая сделка — **проект**,
-этап — **колонка канбана**, договорённость/срок — **задача**, факт/обещание — **заметка**.
-amoCRM остаётся только под лиды/входящие (скилл `amocrm-sync`).
+Ведёт сделки/объекты в SingularityApp. Каждая сделка — **проект**, этап — **колонка канбана**,
+договорённость/срок — **задача**, факт/обещание — **заметка**. amoCRM остаётся под лиды
+(скилл `amocrm-sync`).
 
-## Когда использовать
+Подключается через **нативный MCP** SingularityApp, не через curl.
 
-- Создать/обновить сделку (проект) по объекту
-- Зафиксировать договорённость как задачу со сроком
-- Записать факт/обещание/цитату как заметку к сделке
-- Сменить этап сделки (перенос карточки по колонкам канбана)
-- Ответ на «что в Singularity по объекту X?»
+## Подключение (один раз)
 
-## Доступ (env)
+```bash
+openclaw mcp add singularity --url https://mcp.singularity-app.com/mcp --header "Authorization: Bearer $SINGULARITY_TOKEN"
+```
 
-| Переменная | Что это |
+Токен тот же, что для REST: ЛК SingularityApp → «Доступ к API» → «Создать токен» (сущности:
+проект, задача, заметка, канбан). Нужен тариф Pro/Elite, показывается один раз.
+
+> Если `openclaw mcp add` не принимает `--header`, положи токен в env `SINGULARITY_TOKEN` и
+> задай его в конфиге MCP (см. `openclaw mcp add --help`). Суть одна: **MCP авторизуется тем же
+> токеном**, который ты собрал бы и для REST. MCP не отменяет токен — он его и использует.
+
+## Маппинг (семантика, не зависит от имени инструмента)
+
+| Сущность SingularityApp | Наша сущность |
 | --- | --- |
-| `SINGULARITY_TOKEN` | Bearer-токен. ЛК SingularityApp → «Доступ к API» → «Создать токен», сущности: проект, задача, заметка, канбан |
+| project (проект) | объект/сделка |
+| kanban-status (колонка) | этап сделки |
+| task (задача) | договорённость/срок (дата = due) |
+| task с `isNote` | заметка-факт/обещание |
 
-Токен показывается **один раз** и нужен тариф Pro/Elite. Если нет — скажи владельцу, где
-взять, и не продолжай. Токен в логи и ответы не выводи.
+## Действия через MCP
 
-## Типовые вызовы (exec + curl)
+- Новый объект → создать проект (название = адрес).
+- Договорённость → создать задачу в проекте со сроком.
+- Факт без срока → создать заметку (`isNote`).
+- Этап сменился → перенести карточку по колонке канбана.
 
-База: `https://api.singularity-app.com/v2`. Заголовки: `Authorization: Bearer $SINGULARITY_TOKEN`,
-`Content-Type: application/json`. Точные имена полей сверяй со Swagger: `https://api.singularity-app.com/v2/api`.
+Храни соответствие в `ledger/objects.json` → `"singularity": {"project_id": "...", "kanban": {"<этап>": "<status_id>"}}`.
 
-**Найти проект-сделку по названию:**
-```bash
-curl -s "https://api.singularity-app.com/v2/project?maxCount=100" \
-  -H "Authorization: Bearer $SINGULARITY_TOKEN"
-```
+## Fallback: REST API v2 (только если MCP не подключён)
 
-**Создать проект-сделку** (обязательное поле — `title`):
-```bash
-curl -s -X POST "https://api.singularity-app.com/v2/project" \
-  -H "Authorization: Bearer $SINGULARITY_TOKEN" -H "Content-Type: application/json" \
-  -d '{"title":"<адрес/название объекта>"}'
-```
+База `https://api.singularity-app.com/v2`, заголовок `Authorization: Bearer $SINGULARITY_TOKEN`.
+Swagger: `https://api.singularity-app.com/v2/api`. Ключевые эндпоинты:
 
-**Создать задачу-договорённость со сроком** (в проект; поле привязки к проекту — `projectId`, сверь по Swagger):
-```bash
-curl -s -X POST "https://api.singularity-app.com/v2/task" \
-  -H "Authorization: Bearer $SINGULARITY_TOKEN" -H "Content-Type: application/json" \
-  -d '{"title":"<who>: <what> (до <due>)","start":"<due ISO>","note":"источник: <source>","priority":1,"projectId":"<project_id>"}'
-```
-
-**Создать заметку-факт** (`isNote: true` — заметка вместо задачи):
-```bash
-curl -s -X POST "https://api.singularity-app.com/v2/task" \
-  -H "Authorization: Bearer $SINGULARITY_TOKEN" -H "Content-Type: application/json" \
-  -d '{"title":"<факт/обещание>","note":"источник: <source>","isNote":true,"projectId":"<project_id>"}'
-```
-
-**Список задач проекта:** `GET /v2/task?projectId=<project_id>`.
-
-**Сменить этап** (перенос карточки по колонкам; список колонок — `GET /v2/kanban-status`):
-```bash
-curl -s -X POST "https://api.singularity-app.com/v2/kanban-task-status" \
-  -H "Authorization: Bearer $SINGULARITY_TOKEN" -H "Content-Type: application/json" \
-  -d '{"taskId":"<task_id>","statusId":"<column_id>"}'
-```
-
-## Маппинг
-
-Веди соответствие в `ledger/objects.json` → поле `"singularity": {"project_id": "...", "kanban": {"<этап>": "<status_id>"}}`.
-
-| Событие | Действие в SingularityApp |
-| --- | --- |
-| Новый объект | `POST /v2/project` (title = адрес) |
-| Договорённость зафиксирована | `POST /v2/task` со сроком `start` |
-| Факт/обещание без срока | `POST /v2/task` с `isNote: true` |
-| Этап сменился | `POST /v2/kanban-task-status` |
+- `POST /v2/project` — создать проект (`title`).
+- `POST /v2/task` — задача (`title`, `start`, `note`, `priority`, `isNote`, `projectId`).
+- `GET /v2/task?projectId=...` — список задач проекта.
+- `POST /v2/kanban-task-status` — перенос карточки (`taskId`, `statusId`).
+- `GET /v2/kanban-status` — колонки канбана.
 
 ## Правила
 
-- Никогда не удаляй сущности — только создавай/обновляй.
-- Идемпотентность: перед созданием задачи проверь список проекта (`GET /v2/task?projectId=...`) на совпадение `title`.
-- Ошибки API показывай как есть (HTTP-код + текст ответа), без замалчивания.
-- Если подключён MCP SingularityApp (`openclaw mcp add singularity --url https://mcp.singularity-app.com/mcp`), можно использовать эквивалентные MCP-инструменты вместо curl — семантика та же (проект/задача/канбан).
+- Не удаляй сущности — только создавай/обновляй.
+- Идемпотентность: перед созданием задачи проверь список проекта на совпадение названия.
+- Ошибки показывай как есть, без замалчивания.
+- Токен в логи и ответы не выводи.
