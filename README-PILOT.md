@@ -13,7 +13,8 @@
 | `skills/deadline-monitor` | скилл | Контроль сроков контрагентов, готовые тексты напоминаний |
 | `skills/morning-digest` | скилл | Утренний/вечерний дайджест: срочное, ответы, зависшее, деньги |
 | `skills/expense-ledger` | скилл | Расходы по объектам vs смета и плановая прибыль |
-| `skills/amocrm-sync` | скилл | Задачи/сделки/примечания/воронки amoCRM (REST API) |
+| `skills/amocrm-sync` | скилл | Лиды и входящие в amoCRM (REST API v4) |
+| `skills/singularity-sync` | скилл | Сделки/объекты в SingularityApp: проект/этап/задача/заметка |
 | `skills/mail-triage` | скилл | Спам-фильтр почты, договорённости из писем, «ждут ответа» |
 | `skills/calendar-sync` | скилл | Google/Yandex Календарь: дедлайны → события, расписание в дайджест |
 | `skills/draft-reply` | скилл | Черновики ответов с кнопками «Отправить/Править/Отмена» |
@@ -91,8 +92,9 @@ Wazzup даёт **один API и один вебхук** на WhatsApp (лич�
    openclaw daemon restart
    ```
 5. **amoCRM / Календарь / Почта / Drive** — переменные окружения Gateway:
-   `AMOCRM_SUBDOMAIN`, `AMOCRM_ACCESS_TOKEN`, `GOOGLE_ACCESS_TOKEN`, `GOOGLE_CALENDAR_ID`,
-   `YANDEX_CALDAV_URL`/`_USER`/`_PASSWORD`, IMAP-доступ для почты.
+   `AMOCRM_SUBDOMAIN`, `AMOCRM_ACCESS_TOKEN`, `SINGULARITY_TOKEN` (сделки/объекты),
+   `GOOGLE_ACCESS_TOKEN`, `GOOGLE_CALENDAR_ID`, `YANDEX_CALDAV_URL`/`_USER`/`_PASSWORD`,
+   IMAP-доступ для почты.
    Для Google-сервисов удобен штатный скилл OpenClaw `gog` (Gmail/Calendar/Drive),
    для любого IMAP — `himalaya`.
 6. Проверка: `openclaw gateway status`, `openclaw skills list` (должны быть все

@@ -42,6 +42,8 @@ description: "Реестр объектов недвижимости/ремон�
       },
       "channels": ["telegram:6089511983", "whatsapp:+79001234567", "max:777000"],
       "docs": ["ledger/docs/lenina-12/"],
+      "singularity": {"project_id": "T123", "kanban": {}},
+      "amo": {"lead_id": 123},
       "created": "2026-11-22T10:00:00+03:00",
       "updated": "2026-11-22T10:00:00+03:00"
     }
