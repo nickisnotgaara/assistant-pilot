@@ -25,10 +25,21 @@ _CFG_PATH = Path(os.environ.get("PILOT_CONFIG", PILOT / "wazzup-ingest" / "confi
 CONFIG = json.loads(_CFG_PATH.read_text(encoding="utf-8-sig")) if _CFG_PATH.exists() else {}
 LEDGER = Path(os.environ.get("PILOT_LEDGER_DIR", CONFIG.get("ledger_dir", PILOT / "ledger")))
 _OC = CONFIG.get("openclaw", {})
-HOOK_URL = os.environ.get("PILOT_HOOK_URL") or (
-    _OC.get("gateway_url", "http://127.0.0.1:18789").rstrip("/") + _OC.get("hook_path", "/hooks/agent")
-)
-HOOK_TOKEN = os.environ.get("PILOT_HOOK_TOKEN") or _OC.get("hook_token", "")
+
+
+def _hook_token() -> str:
+    """Токен хука — как в server.py: config.openclaw.hook_token, иначе openclaw.json hooks.token."""
+    if _OC.get("hook_token"):
+        return str(_OC["hook_token"])
+    try:
+        conf = json.loads((Path.home() / ".openclaw" / "openclaw.json").read_text(encoding="utf-8"))
+        return str(conf["hooks"]["token"])
+    except (OSError, KeyError, json.JSONDecodeError):
+        return ""
+
+
+HOOK_URL = os.environ.get("PILOT_HOOK_URL") or _OC.get("hook_url", "http://127.0.0.1:18789/hooks/agent")
+HOOK_TOKEN = os.environ.get("PILOT_HOOK_TOKEN") or _hook_token()
 OWNER_TG_ID = int(os.environ.get("PILOT_OWNER_TG_ID", "6089511983"))
 RUN = datetime.now().strftime("%H%M%S")
 RESULTS = []
