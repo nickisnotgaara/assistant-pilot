@@ -1,0 +1,14 @@
+[Unit]
+Description=Cloudflared tunnel + Wazzup webhook registration
+After=network-online.target wazzup-ingest.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.openclaw/workspace/wazzup-ingest/tunnel.sh
+Restart=always
+RestartSec=5
+Environment=HOME=%h
+
+[Install]
+WantedBy=default.target

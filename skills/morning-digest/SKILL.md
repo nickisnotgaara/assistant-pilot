@@ -36,6 +36,7 @@ description: "Дайджест дня (утро/вечер) в формате CR
 | События по объектам | `ledger/inbox.jsonl` (личные чаты), `ledger/agreements.jsonl`, `ledger/expenses.csv` |
 | Объекты и участники | `ledger/objects.json` |
 | Ждущие владельца | `ledger/drafts.jsonl` (status=pending) |
+| Файлы и документы | `ledger/docs/<object-id>/` и ссылки в `objects.json` → `docs` (Google Drive, `gog drive search`) |
 | Срочное/просроченное | договорённости с due ≤ сегодня / просроченные |
 
 Событие дня = запись с датой за отчётный период. Сопоставляй событие с объектом по

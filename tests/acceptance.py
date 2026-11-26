@@ -10,6 +10,7 @@ Usage:
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -20,25 +21,26 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 PILOT = Path(__file__).resolve().parent.parent
-CONFIG = json.loads((PILOT / "tg-ingest" / "config.json").read_text(encoding="utf-8-sig"))
-LEDGER = Path(CONFIG["ledger_dir"])
-HOOK_URL = CONFIG["openclaw"]["gateway_url"].rstrip("/") + CONFIG["openclaw"]["hook_path"]
-HOOK_TOKEN = CONFIG["openclaw"]["hook_token"]
-OWNER_TG_ID = 6089511983
+_CFG_PATH = Path(os.environ.get("PILOT_CONFIG", PILOT / "wazzup-ingest" / "config.json"))
+CONFIG = json.loads(_CFG_PATH.read_text(encoding="utf-8-sig")) if _CFG_PATH.exists() else {}
+LEDGER = Path(os.environ.get("PILOT_LEDGER_DIR", CONFIG.get("ledger_dir", PILOT / "ledger")))
+_OC = CONFIG.get("openclaw", {})
+HOOK_URL = os.environ.get("PILOT_HOOK_URL") or (
+    _OC.get("gateway_url", "http://127.0.0.1:18789").rstrip("/") + _OC.get("hook_path", "/hooks/agent")
+)
+HOOK_TOKEN = os.environ.get("PILOT_HOOK_TOKEN") or _OC.get("hook_token", "")
+OWNER_TG_ID = int(os.environ.get("PILOT_OWNER_TG_ID", "6089511983"))
 RUN = datetime.now().strftime("%H%M%S")
 RESULTS = []
 
 
 def get_openclaw() -> str:
-    for d in os.environ["PATH"].split(os.pathsep):
-        cand = Path(d) / "openclaw.cmd"
-        if cand.exists():
-            return str(cand)
-    extra = r"C:\Users\User\AppData\Local\nvm\v24.22.3"
-    cand = Path(extra) / "openclaw.cmd"
-    if cand.exists():
-        return str(cand)
-    sys.exit("openclaw.cmd not found")
+    # Linux/macOS: openclaw в PATH; Windows: openclaw.cmd
+    for name in ("openclaw.cmd", "openclaw"):
+        found = shutil.which(name)
+        if found:
+            return found
+    sys.exit("openclaw не найден в PATH")
 
 
 OPENCLAW = get_openclaw()
@@ -88,7 +90,7 @@ def s1_object_card() -> None:
 
 def s2_agreement_from_chat() -> None:
     marker = f"уложить плитку в ванной до 29 ноября ({RUN})"
-    hook(f"Новое сообщение из Telegram, MTProto ingest.\nЧат: Тестов Петр, id 555001\n"
+    hook(f"Новое сообщение из Telegram, Wazzup ingest.\nЧат: Тестов Петр, id 555001\n"
          f"Отправитель: Тестов Петр\nВремя: {datetime.now().isoformat()}\nИсточник: telegram:555001#acc{RUN}\n"
          f"Текст:\nОбещаю {marker}\n\nОбработай по скиллу agreement-extractor. "
          "Если это договорённость, срок или деньги, зафиксируй в реестре договорённостей и поставь напоминание.", "agr")
@@ -141,7 +143,7 @@ def s6_docs() -> None:
 
 
 def s7_context() -> None:
-    hook(f"Новое сообщение из Telegram, MTProto ingest.\nЧат: Михаил, id 555002\nОтправитель: Михаил\n"
+    hook(f"Новое сообщение из Telegram, Wazzup ingest.\nЧат: Михаил, id 555002\nОтправитель: Михаил\n"
          f"Время: {datetime.now().isoformat()}\nИсточник: telegram:555002#ctx{RUN}\nТекст:\n"
          f"Камера приедет в четверг, встречай на складе\n\nОбработай по скиллу agreement-extractor "
          "и обнови контекст объекта по скиллу object-ledger.", "ctx")

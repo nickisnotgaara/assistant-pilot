@@ -1,0 +1,14 @@
+[Unit]
+Description=Wazzup webhook ingest -> OpenClaw
+After=network-online.target openclaw-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.openclaw/workspace/wazzup-ingest
+ExecStart=/usr/bin/python3 -u %h/.openclaw/workspace/wazzup-ingest/server.py --config %h/.openclaw/workspace/wazzup-ingest/config.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,9 +1,7 @@
-# Секреты и живые сессии Telegram (MTProto)
-tg-ingest/config.json
-tg-ingest/*.session
-tg-ingest/*.session-journal
-tg-ingest/ingest.log
-tg-ingest/contacts.txt
+# Wazzup: ключ API и секрет вебхука
+wazzup-ingest/config.json
+wazzup-ingest/.processed
+wazzup-ingest/.cloudflared.log
 .env
 .env.*
 

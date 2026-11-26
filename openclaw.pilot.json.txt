@@ -1,36 +1,41 @@
-// OpenClaw — конфиг пилота «ИИ-ассистент по объектам»
+// OpenClaw — конфиг пилота «ИИ-ассистент по объектам» (OpenClaw + Wazzup)
+//
 // Установка: скопируй содержимое в ~/.openclaw/openclaw.json (слить с существующим!)
-// или выполни: openclaw configure
+// или выполни: openclaw config patch --file openclaw.pilot.json.txt
 {
   agents: {
     defaults: {
       workspace: "~/.openclaw/workspace",
       userTimezone: "Europe/Moscow",
+      models: {
+        "deepseek/deepseek-flash": { alias: "DeepSeek Flash" },
+      },
+      model: {
+        primary: "deepseek/deepseek-flash",
+        fallbacks: ["xiaomi-token-plan/mimo-v2.6-pro"],
+      },
+    },
+    entries: {
+      main: { workspace: "~/.openclaw/workspace" },
     },
   },
 
-  // ── Мессенджеры ──────────────────────────────────────────────
-  // WhatsApp: видит входящие переписки подключённого номера (linked device, Baileys).
-  // ВАЖНО: используй отдельный номер/аккаунт под агента — риск бана на неофициальном клиенте.
+  // ── Пульт управления: твой Telegram-бот ──────────────────────────────
+  // Диалог с агентом, дайджесты, кнопки «Отправить/Править/Отмена».
+  // Токен задаётся через: openclaw channels add --channel telegram --token <TOKEN>
   channels: {
-    whatsapp: {
-      dmPolicy: "pairing", // первое сообщение нового отправителя — на согласование
-      allowFrom: ["+79001234567"], // номер владельца (кто может управлять)
-      groupPolicy: "allowlist", // группы — только по списку
-      groupAllowFrom: [], // id рабочих групп (семья/стройка) — добавишь позже
-    },
-
-    // Telegram: режим бота (Bot API) — диалог с агентом и группы.
-    // Личные чаты клиента читает tg-ingest (MTProto userbot, см. tg-ingest/ и README).
     telegram: {
-      // токен задаётся через: openclaw channels add --channel telegram
+      enabled: true,
       dmPolicy: "pairing",
-      allowFrom: [], // telegram id владельца
+      allowFrom: ["<ВАШ_TG_ID>"],
+      defaultTo: "<ВАШ_TG_ID>",
+      groupPolicy: "allowlist",
+      groupAllowFrom: [],
     },
   },
 
-  // ── Входящие webhooks (для tg-ingest и внешних триггеров) ─────
-  // Токен замени на длинный случайный: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+  // ── Входящий вебхук от wazzup-ingest (Wazzup → агент) ───────────────
+  // Токен: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
   hooks: {
     enabled: true,
     token: "ЗАМЕНИ_НА_ДЛИННЫЙ_СЛУЧАЙНЫЙ_ТОКЕН",
@@ -39,7 +44,12 @@
     allowRequestSessionKey: false,
   },
 
-  // ── Почта (IMAP) ─────────────────────────────────────────────
-  // Подключение: openclaw configure (раздел почты), либо см. docs/automation/imap.md.
-  // imap: { host: "imap.gmail.com", port: 993, user: "...", password: "секрет" },
+  // ── Сервисы пилота ───────────────────────────────────────────────────
+  // Wazzup-ингест (WhatsApp / Telegram / MAX через один API) лежит в
+  // <workspace>/wazzup-ingest/, запускается systemd-юнитом wazzup-ingest.service.
+  //
+  // amoCRM: AMOCRM_SUBDOMAIN, AMOCRM_ACCESS_TOKEN — в окружении Gateway.
+  // Календарь: GOOGLE_ACCESS_TOKEN (+ GOOGLE_CALENDAR_ID) или YANDEX_CALDAV_*.
+  // Почта: IMAP-доступ, плагин imap.
+  // Google Drive/Calendar: штатный скилл OpenClaw `gog` (gog auth add ...).
 }
