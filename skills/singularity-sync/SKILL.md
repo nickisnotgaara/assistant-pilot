@@ -11,18 +11,23 @@ description: "SingularityApp через нативный MCP: сделка=пр�
 
 Подключается через **нативный MCP** SingularityApp, не через curl.
 
-## Подключение (один раз)
+## Подключение (один раз, OAuth)
+
+MCP SingularityApp авторизуется через **OAuth**, а не токеном из ЛК (токен «Доступ к API» —
+только для REST-fallback). Нужен тариф **Pro/Elite**.
 
 ```bash
-openclaw mcp add singularity --url https://mcp.singularity-app.com/mcp --header "Authorization: Bearer $SINGULARITY_TOKEN"
+openclaw mcp add singularity --url https://mcp.singularity-app.com/mcp --auth oauth --transport streamable-http
+openclaw mcp login singularity
 ```
 
-Токен тот же, что для REST: ЛК SingularityApp → «Доступ к API» → «Создать токен» (сущности:
-проект, задача, заметка, канбан). Нужен тариф Pro/Elite, показывается один раз.
+`mcp login` печатает ссылку авторизации: клиент входит в SingularityApp и подтверждает доступ.
+Удалённо — скопировать URL из браузера и завершить `openclaw mcp login singularity --code <code>`
+(если в redirect есть `iss` — добавить `--issuer <iss>`).
 
-> Если `openclaw mcp add` не принимает `--header`, положи токен в env `SINGULARITY_TOKEN` и
-> задай его в конфиге MCP (см. `openclaw mcp add --help`). Суть одна: **MCP авторизуется тем же
-> токеном**, который ты собрал бы и для REST. MCP не отменяет токен — он его и использует.
+⚠️ **Транспорт обязательно `streamable-http`.** Без него OpenClaw пробует SSE и получает `405`
+от сервера. Если сервер уже создан:
+`openclaw mcp set singularity '{"url":"https://mcp.singularity-app.com/mcp","auth":"oauth","transport":"streamable-http"}'`.
 
 ## Маппинг (семантика, не зависит от имени инструмента)
 
