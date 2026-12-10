@@ -1,0 +1,22 @@
+{
+  "channels": {
+    "telegram": { "capabilities": { "inlineButtons": "dm" } }
+  },
+  "plugins": {
+    "allow": ["flipper-approval", "telegram", "deepseek"],
+    "slots": { "memory": "none" },
+    "load": { "paths": ["${PILOT_APPROVAL_PLUGIN}"] },
+    "entries": {
+      "flipper-approval": {
+        "enabled": true,
+        "config": {
+          "owner": "${PILOT_VOICE_TELEGRAM_ID}",
+          "database": "${PILOT_APPROVAL_DB}",
+          "python": "${PILOT_VOICE_PYTHON}",
+          "mailScript": "${PILOT_MAIL_SCRIPT}"
+        }
+      }
+    }
+  },
+  "tools": { "allow": ["pilot_read", "pilot_propose"] }
+}

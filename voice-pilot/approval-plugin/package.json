@@ -1,0 +1,10 @@
+{
+  "name": "@assistant-pilot/flipper-approval",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "openclaw": {
+    "extensions": ["./index.mjs"],
+    "compat": { "pluginApi": ">=2026.11.8" }
+  }
+}

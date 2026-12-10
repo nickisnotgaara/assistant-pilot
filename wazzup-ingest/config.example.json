@@ -4,6 +4,7 @@
     "base_url": "https://api.wazzup24.com/v3",
     "webhook_secret": "СЛУЧАЙНЫЙ_ДЛИННЫЙ_СЕКРЕТ",
     "public_base_url": "",
+    "download_attachments": false,
     "allowed_channels": ["CHANNEL_ID_TGAPI", "CHANNEL_ID_WAPI", "CHANNEL_ID_MAX"],
     "chats_mode": "all",
     "allowed_chats": [],
@@ -11,6 +12,7 @@
     "send_clear_unanswered": false
   },
   "openclaw": {
+    "forward_to_agent": false,
     "hook_url": "http://127.0.0.1:18789/hooks/agent",
     "agent_id": "main",
     "deliver": false

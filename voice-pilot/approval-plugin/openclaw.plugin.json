@@ -1,0 +1,17 @@
+{
+  "id": "flipper-approval",
+  "name": "Flipper approvals",
+  "description": "Owner-reviewed actions and read-only dashboards for the property assistant.",
+  "contracts": { "tools": ["pilot_read", "pilot_propose"] },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "owner": { "type": "string", "pattern": "^[1-9][0-9]+$" },
+      "database": { "type": "string" },
+      "python": { "type": "string" },
+      "mailScript": { "type": "string" }
+    },
+    "required": ["owner", "database"],
+    "additionalProperties": false
+  }
+}

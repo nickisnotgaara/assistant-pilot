@@ -1,0 +1,532 @@
+import { createHash } from "node:crypto";
+
+const CALENDAR = "https://www.googleapis.com/calendar/v3";
+const DRIVE = "https://www.googleapis.com/drive/v3";
+const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me";
+const SINGULARITY = "https://api.singularity-app.com/v2";
+const WAZZUP = "https://api.wazzup24.com/v3";
+const FOLDER = "application/vnd.google-apps.folder";
+const FILE_FIELDS = "id,name,mimeType,parents,trashed,driveId,webViewLink";
+const EVENT_FIELDS = "id,summary,start,end,status,etag,htmlLink";
+
+function requireThat(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function requireCurrent(condition, message) {
+  if (!condition) throw Object.assign(new Error(message), { code: "STALE" });
+}
+
+function isText(value, max) {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= max;
+}
+
+function text(value, field, max) {
+  requireThat(isText(value, max), `Invalid ${field}`);
+  return value;
+}
+
+function matches(value, pattern) {
+  return typeof value === "string" && pattern.exec(value)?.[0] === value;
+}
+
+function segment(value, field, pattern = /^[A-Za-z0-9_@.+-]{1,1024}$/u) {
+  requireThat(matches(value, pattern) && value !== "." && value !== "..", `Invalid ${field}`);
+  return encodeURIComponent(value);
+}
+
+function instant(value) {
+  if (!matches(value, /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/u)) {
+    return NaN;
+  }
+  const date = value.slice(0, 10);
+  const day = new Date(`${date}T00:00:00Z`);
+  return Number.isFinite(day.valueOf()) && day.toISOString().slice(0, 10) === date
+    ? Date.parse(value) : NaN;
+}
+
+function checkedTime(value, field) {
+  requireThat(Number.isFinite(instant(value)), `Invalid ${field}: use a datetime with a UTC offset`);
+  return value.replace(/^(.*T\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})$/u, "$1:00$2");
+}
+
+function eventTimes(start, end) {
+  const from = checkedTime(start, "start");
+  const until = checkedTime(end, "end");
+  requireThat(instant(from) < instant(until), "Event end must follow start");
+  return { start: { dateTime: from }, end: { dateTime: until } };
+}
+
+function numericId(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function amoId(value, field) {
+  const id = matches(value, /^[1-9]\d*$/u) ? Number(value) : value;
+  requireThat(numericId(id), `Invalid ${field}`);
+  return id;
+}
+
+function approvalKey(id) {
+  return createHash("sha256").update(`voice-pilot:${text(id, "approval id", 256)}`).digest("hex");
+}
+
+function receipt(id, url) {
+  requireThat(numericId(id) || matches(id, /^[A-Za-z0-9_.:@+-]{1,1024}$/u), "Provider did not return a receipt ID");
+  return { reference: String(id), ...(url && { url }) };
+}
+
+function providerLink(value, allowed) {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !url.port && allowed(url)
+      ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function client(fetchImpl, provider, base, token) {
+  const available = () => Boolean(base && matches(token, /^[\x21-\x7E]+$/u) && typeof fetchImpl === "function");
+  async function request(path, { method = "GET", query = {}, body, etag, allowEmpty = false } = {}) {
+    requireThat(available(), `${provider} is not configured`);
+    const url = new URL(`${base}${path}`);
+    for (const [key, value] of Object.entries(query)) {
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item !== undefined) url.searchParams.append(key, item);
+      }
+    }
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (etag !== undefined) headers["If-Match"] = etag;
+    const writing = method !== "GET";
+    const uncertain = writing ? "; remote outcome is unknown, do not retry automatically" : "";
+    let response;
+    try {
+      response = await fetchImpl(url.href, {
+        method, headers, redirect: "error", signal: AbortSignal.timeout(10_000),
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+    } catch {
+      throw new Error(`${provider} network request failed${uncertain}`);
+    }
+    if (!response.ok) {
+      const status = Number.isInteger(response.status) ? response.status : "unknown";
+      if (status === 412) requireCurrent(false, `${provider} record changed before the write (HTTP 412)`);
+      throw new Error(`${provider} HTTP ${status}${status >= 500 ? uncertain : ""}`);
+    }
+    if (response.status === 204 && allowEmpty && !writing) return { data: null };
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      throw new Error(`${provider} returned invalid JSON${uncertain}`);
+    }
+    requireThat(data && typeof data === "object" && !Array.isArray(data) && !data.error,
+      `${provider} returned an invalid response${uncertain}`);
+    return { data, etag: response.headers?.get?.("etag") };
+  }
+  return { available, request };
+}
+
+function clients(env, fetchImpl) {
+  const subdomain = env.AMOCRM_SUBDOMAIN;
+  const amoOrigin = matches(subdomain, /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu)
+    ? `https://${subdomain.toLowerCase()}.amocrm.ru` : undefined;
+  return {
+    singularity: client(fetchImpl, "Singularity", SINGULARITY, env.SINGULARITY_TOKEN),
+    calendar: client(fetchImpl, "Calendar", CALENDAR, env.GOOGLE_ACCESS_TOKEN),
+    gmail: client(fetchImpl, "Gmail", GMAIL, env.GOOGLE_ACCESS_TOKEN),
+    drive: client(fetchImpl, "Drive", DRIVE, env.GOOGLE_ACCESS_TOKEN),
+    amo: client(fetchImpl, "amoCRM", amoOrigin && `${amoOrigin}/api/v4`, env.AMOCRM_ACCESS_TOKEN),
+    wazzup: client(fetchImpl, "Wazzup", WAZZUP, env.WAZZUP_API_KEY),
+    amoOrigin,
+  };
+}
+
+function action(service, execute, configured = true) {
+  const available = () => configured && service.available();
+  return {
+    available,
+    async execute(data, id) {
+      requireThat(available(), "Remote action is not configured");
+      return execute(data, id);
+    },
+  };
+}
+
+function taskPath(id) {
+  return `/task/${segment(id, "taskId", /^T-[A-Za-z0-9_-]{1,128}$/u)}`;
+}
+
+async function openTask(service, path, taskId) {
+  const { data } = await service.request(path);
+  requireCurrent(data.id === taskId && !data.isNote && !data.deleteDate && !data.journalDate && !data.removed,
+    "Singularity task is not active");
+  return data;
+}
+
+function verifyTaskTime(data, due, title) {
+  requireThat(instant(data.start) === instant(due) && data.useTime === true && data.title === title,
+    "Singularity did not confirm the requested title and timed start");
+}
+
+function singularityActions(service) {
+  return {
+    "singularity.create": action(service, async ({ projectId, title, due, source }, id) => {
+      segment(projectId, "projectId", /^P-[A-Za-z0-9_-]{1,128}$/u);
+      const body = {
+        projectId, title: text(title, "title", 1024), start: checkedTime(due, "due"), useTime: true,
+        externalId: `voice-pilot-${approvalKey(id)}`,
+      };
+      if (source !== undefined) body.note = JSON.stringify([{ insert: `Source: ${text(source, "source", 2048)}\n` }]);
+      const { data } = await service.request("/task", { method: "POST", body });
+      requireThat(data.projectId === projectId, "Singularity did not confirm the task project");
+      verifyTaskTime(data, due, title);
+      return receipt(data.id);
+    }),
+    "singularity.update": action(service, async ({ taskId, title, due, expectedDue, expectedTitle }) => {
+      const path = taskPath(taskId);
+      const body = { title: text(title, "title", 1024), start: checkedTime(due, "due"), useTime: true };
+      if (expectedDue !== null) checkedTime(expectedDue, "expectedDue");
+      const current = await openTask(service, path, taskId);
+      const matchingDue = expectedDue === null ? current.start == null : instant(current.start) === instant(expectedDue);
+      requireCurrent(current.checked === 0 && matchingDue && (expectedTitle === undefined || current.title === expectedTitle),
+        "Singularity task changed since it was proposed");
+      const { data } = await service.request(path, { method: "PATCH", body });
+      requireThat(data.id === taskId, "Singularity returned a different task");
+      verifyTaskTime(data, due, title);
+      return receipt(data.id);
+    }),
+    "singularity.complete": action(service, async ({ taskId, title }) => {
+      const path = taskPath(taskId);
+      text(title, "title", 1024);
+      const current = await openTask(service, path, taskId);
+      requireCurrent(current.title === title && (current.checked === 0 || current.checked === 1),
+        "Singularity task changed since it was proposed");
+      if (current.checked === 1) return receipt(current.id);
+      const { data } = await service.request(path, { method: "PATCH", body: { checked: 1 } });
+      requireThat(data.id === taskId && data.checked === 1, "Singularity did not confirm the task was checked");
+      return receipt(data.id);
+    }),
+  };
+}
+
+function eventsPath(calendarId) {
+  return `/calendars/${segment(calendarId, "calendarId")}/events`;
+}
+
+function calendarReceipt(event, id, title, start, end) {
+  requireThat(event.id === id && event.summary === title
+      && instant(event.start?.dateTime) === instant(start) && instant(event.end?.dateTime) === instant(end),
+    "Calendar did not confirm the requested event");
+  const url = providerLink(event.htmlLink, ({ hostname, pathname }) =>
+    hostname === "calendar.google.com" || (hostname === "www.google.com" && pathname.startsWith("/calendar/")));
+  return receipt(event.id, url);
+}
+
+function strongEtag(value) {
+  return matches(value, /^"[\x21\x23-\x7E]+"$/u);
+}
+
+function calendarActions(service) {
+  const query = { sendUpdates: "none" };
+  return {
+    "calendar.create": action(service, async ({ calendarId, title, start, end, source }, id) => {
+      const path = eventsPath(calendarId);
+      const body = { id: approvalKey(id), summary: text(title, "title", 1024), ...eventTimes(start, end) };
+      if (source !== undefined) {
+        body.description = text(source, "source", 2048).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      }
+      const { data } = await service.request(path, { method: "POST", query, body });
+      return calendarReceipt(data, body.id, title, start, end);
+    }),
+    "calendar.update": action(service, async ({
+      calendarId, eventId, title, start, end, expectedStart, expectedEnd, expectedTitle, expectedEtag,
+    }) => {
+      const path = `${eventsPath(calendarId)}/${segment(eventId, "eventId")}`;
+      const body = { summary: text(title, "title", 1024), ...eventTimes(start, end) };
+      checkedTime(expectedStart, "expectedStart");
+      if (expectedEnd !== undefined) checkedTime(expectedEnd, "expectedEnd");
+      const { data: current } = await service.request(path);
+      requireCurrent(current.id === eventId && current.status !== "cancelled" && !current.recurrence?.length
+          && (current.eventType === undefined || current.eventType === "default")
+          && instant(current.start?.dateTime) === instant(expectedStart)
+          && (expectedEnd === undefined || instant(current.end?.dateTime) === instant(expectedEnd))
+          && (expectedTitle === undefined || current.summary === expectedTitle)
+          && (expectedEtag === undefined || current.etag === expectedEtag),
+        "Calendar event changed since it was proposed or is not a supported timed event");
+      requireThat(strongEtag(current.etag), "Calendar did not return an event ETag");
+      const { data } = await service.request(path, { method: "PATCH", query, body, etag: current.etag });
+      return calendarReceipt(data, eventId, title, start, end);
+    }),
+  };
+}
+
+function configuredRoutes(value, isRoute, key) {
+  if (typeof value !== "string") return new Set();
+  try {
+    const routes = JSON.parse(value);
+    if (Array.isArray(routes) && routes.every(isRoute)) return new Set(routes.map(key));
+  } catch {
+    // A malformed allowlist disables the action.
+  }
+  return new Set();
+}
+
+function singleEmbedded(data, name) {
+  const values = data._embedded?.[name];
+  requireThat(Array.isArray(values) && values.length === 1 && values[0] && typeof values[0] === "object",
+    "amoCRM did not return exactly one receipt");
+  return values[0];
+}
+
+function pipelineList(data) {
+  const pipelines = data._embedded?.pipelines;
+  requireThat(Array.isArray(pipelines), "amoCRM returned invalid pipelines");
+  return pipelines;
+}
+
+function amoActions(service, origin, routes) {
+  const key = ({ pipelineId, statusId }) => `${pipelineId}:${statusId}`;
+  const allowed = configuredRoutes(routes, (r) => numericId(r?.pipelineId) && numericId(r?.statusId), key);
+  const verifyAllowed = (pipelineId, statusId) => requireThat(allowed.has(key({ pipelineId, statusId })),
+    "amoCRM pipeline and status are not an allowed route");
+  const enabled = allowed.size > 0;
+  function verifyLiveRoute(pipelines, pipelineId, statusId) {
+    const pipeline = pipelines.find((item) => item?.id === pipelineId);
+    const statuses = pipeline?._embedded?.statuses;
+    requireThat(pipeline?.is_archive === false && Array.isArray(statuses)
+        && statuses.some((s) => s?.id === statusId && s.pipeline_id === pipelineId && s.type === 0),
+      "amoCRM route is not an active pipeline and lead status");
+  }
+  async function pipelines() {
+    const { data } = await service.request("/leads/pipelines");
+    return pipelineList(data);
+  }
+  async function verifyDestination(pipelineId, statusId) {
+    verifyAllowed(pipelineId, statusId);
+    verifyLiveRoute(await pipelines(), pipelineId, statusId);
+  }
+  async function activeLead(lead) {
+    const { data } = await service.request(`/leads/${lead}`, { allowEmpty: true });
+    requireCurrent(data?.id === lead && data.is_deleted === false, "amoCRM lead is not active");
+    return data;
+  }
+  const leadLink = (lead) => `${origin}/leads/detail/${lead}`;
+  return {
+    "amo.create": action(service, async ({ title, pipelineId, statusId }) => {
+      const pipeline_id = amoId(pipelineId, "pipelineId");
+      const status_id = amoId(statusId, "statusId");
+      const name = text(title, "title", 1024);
+      await verifyDestination(pipeline_id, status_id);
+      const { data } = await service.request("/leads", { method: "POST", body: [{ name, pipeline_id, status_id }] });
+      const { id } = singleEmbedded(data, "leads");
+      requireThat(numericId(id), "amoCRM did not return a lead ID");
+      return receipt(id, leadLink(id));
+    }, enabled),
+    "amo.move": action(service, async ({ leadId, pipelineId, statusId, expectedPipelineId, expectedStatusId }) => {
+      const lead = amoId(leadId, "leadId");
+      const pipeline_id = amoId(pipelineId, "pipelineId");
+      const status_id = amoId(statusId, "statusId");
+      const fromPipeline = amoId(expectedPipelineId, "expectedPipelineId");
+      const fromStatus = amoId(expectedStatusId, "expectedStatusId");
+      verifyAllowed(fromPipeline, fromStatus);
+      await verifyDestination(pipeline_id, status_id);
+      const current = await activeLead(lead);
+      requireCurrent(current.pipeline_id === fromPipeline && current.status_id === fromStatus,
+        "amoCRM lead changed stage since it was proposed");
+      if (fromPipeline === pipeline_id && fromStatus === status_id) return receipt(current.id, leadLink(current.id));
+      const { data } = await service.request(`/leads/${lead}`, { method: "PATCH", body: { pipeline_id, status_id } });
+      const updated = data._embedded ? singleEmbedded(data, "leads") : data;
+      requireThat(updated.id === lead, "amoCRM returned a different lead");
+      return receipt(updated.id, leadLink(updated.id));
+    }, enabled),
+    "amo.note": action(service, async ({ leadId, text: note }) => {
+      const lead = amoId(leadId, "leadId");
+      text(note, "text", 10_000);
+      const knownRoutes = await pipelines();
+      const current = await activeLead(lead);
+      verifyAllowed(current.pipeline_id, current.status_id);
+      verifyLiveRoute(knownRoutes, current.pipeline_id, current.status_id);
+      const { data } = await service.request(`/leads/${lead}/notes`, {
+        method: "POST", body: [{ note_type: "common", params: { text: note } }],
+      });
+      const { id, entity_id } = singleEmbedded(data, "notes");
+      requireThat(numericId(id) && entity_id === lead, "amoCRM did not confirm a note on the approved lead");
+      return receipt(id, leadLink(lead));
+    }, enabled),
+  };
+}
+
+function wazzupAction(service, routes) {
+  const chatTypes = new Set(["whatsapp", "whatsgroup", "viber", "instagram", "telegram", "telegroup", "vk", "avito", "max", "maxgroup"]);
+  const key = ({ channelId, chatType, chatId }) => JSON.stringify([channelId, chatType, chatId]);
+  const allowed = configuredRoutes(routes, (r) =>
+    matches(r?.channelId, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu)
+      && chatTypes.has(r.chatType) && matches(r.chatId, /^[A-Za-z0-9_.:@+-]{1,256}$/u)
+      && (!["whatsapp", "viber"].includes(r.chatType) || /^\d+$/u.test(r.chatId))
+      && (r.chatType !== "instagram" || !r.chatId.startsWith("@")), key);
+  return action(service, async ({ channelId, chatType, chatId, text: message }, id) => {
+    requireThat(allowed.has(key({ channelId, chatType, chatId })), "Wazzup recipient route is not allowed");
+    text(message, "text", 10_000);
+    requireThat(!/^\s*@template:/iu.test(message), "Wazzup message templates are not supported");
+    const { data } = await service.request("/message", {
+      method: "POST", body: { channelId, chatType, chatId, text: message, crmMessageId: approvalKey(id) },
+    });
+    requireThat(data.chatId === chatId && typeof data.messageId === "string", "Wazzup did not confirm the approved recipient");
+    return receipt(data.messageId);
+  }, allowed.size > 0);
+}
+
+function gmailPath(messageId) {
+  return `/messages/${segment(messageId, "messageId", /^[A-Za-z0-9_-]{1,256}$/u)}`;
+}
+
+function gmailArchive(service) {
+  return action(service, async ({ messageId }) => {
+    const { data } = await service.request(`${gmailPath(messageId)}/modify`, {
+      method: "POST", body: { removeLabelIds: ["INBOX"] },
+    });
+    const labels = data.labelIds ?? [];
+    requireThat(data.id === messageId && Array.isArray(labels) && !labels.includes("INBOX"),
+      "Gmail did not confirm the message was archived");
+    return receipt(data.id);
+  });
+}
+
+function drivePath(fileId, field = "fileId") {
+  return `/files/${segment(fileId, field, /^[A-Za-z0-9_-]{1,256}$/u)}`;
+}
+
+const driveFileQuery = { supportsAllDrives: true, fields: FILE_FIELDS };
+
+function driveMove(service) {
+  return action(service, async ({ fileId, fromFolderId, toFolderId }) => {
+    const path = drivePath(fileId);
+    drivePath(fromFolderId, "fromFolderId");
+    const folderPath = drivePath(toFolderId, "toFolderId");
+    requireThat(new Set([fileId, fromFolderId, toFolderId]).size === 3, "Drive move requires distinct file and folder IDs");
+    const { data: folder } = await service.request(folderPath, { query: driveFileQuery });
+    requireCurrent(folder.id === toFolderId && folder.mimeType === FOLDER && folder.trashed === false,
+      "Drive destination is not an active folder");
+    const { data: file, etag } = await service.request(path, { query: driveFileQuery });
+    requireCurrent(file.id === fileId && file.trashed === false && isText(file.mimeType, 256) && file.mimeType !== FOLDER
+        && Array.isArray(file.parents) && file.parents.length === 1 && file.parents[0] === fromFolderId,
+      "Drive file is not in the approved source folder");
+    requireThat((file.driveId ?? null) === (folder.driveId ?? null), "Drive moves must stay within the same drive");
+    const { data } = await service.request(path, {
+      method: "PATCH", body: {}, query: { ...driveFileQuery, addParents: toFolderId, removeParents: fromFolderId },
+      etag: strongEtag(etag) ? etag : undefined,
+    });
+    requireThat(data.id === fileId && Array.isArray(data.parents) && data.parents.length === 1
+      && data.parents[0] === toFolderId, "Drive did not confirm the destination parent");
+    const url = providerLink(data.webViewLink, ({ hostname }) => ["drive.google.com", "docs.google.com"].includes(hostname));
+    return receipt(data.id, url);
+  });
+}
+
+export function remoteActions({ env = process.env, fetch: fetchImpl = globalThis.fetch } = {}) {
+  const { singularity, calendar, amo, amoOrigin, wazzup, gmail, drive } = clients(env, fetchImpl);
+  return {
+    ...singularityActions(singularity),
+    ...calendarActions(calendar),
+    ...amoActions(amo, amoOrigin, env.AMOCRM_ALLOWED_ROUTES),
+    "wazzup.send": wazzupAction(wazzup, env.WAZZUP_ALLOWED_ROUTES),
+    "gmail.archive": gmailArchive(gmail),
+    "drive.move": driveMove(drive),
+  };
+}
+
+function optionalText(value, field, max) {
+  return value === undefined ? undefined : text(value, field, max);
+}
+
+function readPage(data, name) {
+  const items = data[name] ?? [];
+  requireThat(Array.isArray(items), "Provider returned invalid search results");
+  return { items, ...(data.nextPageToken && { nextPageToken: data.nextPageToken }) };
+}
+
+function driveLiteral(value) {
+  return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+}
+
+function amoLead(data) {
+  return { id: data.id, title: data.name, pipelineId: data.pipeline_id, statusId: data.status_id };
+}
+
+export function remoteReads({ env = process.env, fetch: fetchImpl = globalThis.fetch } = {}) {
+  const services = clients(env, fetchImpl);
+  return {
+    async calendar({ calendarId = env.GOOGLE_CALENDAR_ID || "primary", eventId, start, end, query, pageToken } = {}) {
+      const path = eventsPath(calendarId);
+      if (eventId !== undefined) {
+        const { data } = await services.calendar.request(`${path}/${segment(eventId, "eventId")}`, {
+          query: { fields: EVENT_FIELDS },
+        });
+        return data;
+      }
+      const timeMin = start === undefined ? undefined : checkedTime(start, "start");
+      const timeMax = end === undefined ? undefined : checkedTime(end, "end");
+      if (start !== undefined && end !== undefined) requireThat(instant(start) < instant(end), "Calendar end must follow start");
+      const { data } = await services.calendar.request(path, { query: {
+        timeMin, timeMax, q: optionalText(query, "query", 1024), pageToken: optionalText(pageToken, "pageToken", 2048),
+        singleEvents: true, orderBy: "startTime", maxResults: 25, fields: `nextPageToken,items(${EVENT_FIELDS})`,
+      } });
+      return readPage(data, "items");
+    },
+    async gmail({ messageId, query, pageToken } = {}) {
+      if (messageId !== undefined) {
+        const { data } = await services.gmail.request(gmailPath(messageId), { query: {
+          format: "metadata", metadataHeaders: ["From", "To", "Subject", "Date"],
+          fields: "id,threadId,labelIds,snippet,internalDate,payload(headers)",
+        } });
+        return data;
+      }
+      const { data } = await services.gmail.request("/messages", { query: {
+        q: optionalText(query, "query", 1024), pageToken: optionalText(pageToken, "pageToken", 2048),
+        maxResults: 25, fields: "nextPageToken,messages(id,threadId)",
+      } });
+      return readPage(data, "messages");
+    },
+    async drive({ fileId, folderId, query, pageToken } = {}) {
+      if (fileId !== undefined) {
+        const { data } = await services.drive.request(drivePath(fileId), { query: driveFileQuery });
+        return data;
+      }
+      const terms = ["trashed = false"];
+      if (folderId !== undefined) {
+        drivePath(folderId, "folderId");
+        terms.push(`${driveLiteral(folderId)} in parents`);
+      }
+      if (query !== undefined) terms.push(`name contains ${driveLiteral(text(query, "query", 1024))}`);
+      const { data } = await services.drive.request("/files", { query: {
+        q: terms.join(" and "), pageToken: optionalText(pageToken, "pageToken", 2048), pageSize: 25,
+        spaces: "drive", fields: `nextPageToken,files(${FILE_FIELDS})`,
+        supportsAllDrives: true, includeItemsFromAllDrives: true,
+      } });
+      return readPage(data, "files");
+    },
+    async amo({ leadId, query, page = 1, pipelines = false } = {}) {
+      if (pipelines) {
+        const { data } = await services.amo.request("/leads/pipelines");
+        return { items: pipelineList(data).map((p) => ({
+          id: p.id, name: p.name, archived: p.is_archive,
+          statuses: p._embedded?.statuses?.map((s) => ({ id: s.id, name: s.name, type: s.type })),
+        })) };
+      }
+      if (leadId !== undefined) {
+        const { data } = await services.amo.request(`/leads/${amoId(leadId, "leadId")}`);
+        return amoLead(data);
+      }
+      const { data } = await services.amo.request("/leads", { allowEmpty: true, query: {
+        query: optionalText(query, "query", 1024), page: amoId(page, "page"), limit: 25,
+      } });
+      const leads = data?._embedded?.leads ?? [];
+      requireThat(Array.isArray(leads), "amoCRM returned invalid leads");
+      return { items: leads.map(amoLead), ...(data?._links?.next && { nextPage: Number(page) + 1 }) };
+    },
+  };
+}

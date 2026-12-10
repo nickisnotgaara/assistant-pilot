@@ -1,0 +1,65 @@
+{
+  "gateway": {
+    "mode": "local",
+    "bind": "loopback",
+    "port": 18819,
+    "auth": { "mode": "token" }
+  },
+  "agents": {
+    "defaults": {
+      "workspace": "${PILOT_VOICE_WORKSPACE}",
+      "userTimezone": "Europe/Moscow",
+      "model": { "primary": "deepseek/deepseek-flash" }
+    }
+  },
+  "channels": {
+    "telegram": {
+      "enabled": true,
+      "dmPolicy": "allowlist",
+      "allowFrom": ["${PILOT_VOICE_TELEGRAM_ID}"],
+      "groupPolicy": "disabled"
+    }
+  },
+  "commands": {
+    "native": false,
+    "nativeSkills": false,
+    "text": false,
+    "bash": false,
+    "config": false,
+    "debug": false,
+    "restart": false
+  },
+  "hooks": { "enabled": false },
+  "tools": {
+    "profile": "full",
+    "allow": ["read"],
+    "deny": ["skills_read"],
+    "toolSearch": false,
+    "codeMode": false,
+    "fs": { "workspaceOnly": true },
+    "elevated": { "enabled": false },
+    "media": {
+      "models": [
+        {
+          "type": "cli",
+          "command": "${PILOT_VOICE_PYTHON}",
+          "args": ["${PILOT_VOICE_TRANSCRIBER}", "{{AttachmentPath}}"],
+          "capabilities": ["audio"]
+        }
+      ],
+      "audio": {
+        "enabled": true,
+        "maxBytes": 8388608,
+        "timeoutSeconds": 90,
+        "echoTranscript": true,
+        "echoFormat": "Распознано / Transcript:\n{transcript}",
+        "scope": {
+          "default": "deny",
+          "rules": [
+            { "action": "allow", "match": { "channel": "telegram", "chatType": "direct" } }
+          ]
+        }
+      }
+    }
+  }
+}
