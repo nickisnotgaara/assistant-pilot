@@ -16,14 +16,13 @@ function setup(t) {
   return { approvals, db, task, staged, press, expire: () => { time += 101; } };
 }
 
-test("only the owner can approve the action on the delivered preview", async (t) => {
+test("only the owner can approve the proposal", async (t) => {
   const { approvals, task, staged, press } = setup(t);
   const calls = [];
   const perform = (...args) => { calls.push(args); return { reference: "TASK-1" }; };
   assert.equal((await approvals.decide(press(), perform)).status, "unpublished");
-  assert.equal(approvals.publish(staged.id, "42"), true);
+  assert.equal(approvals.publish(staged.id), true);
   assert.equal((await approvals.decide(press({ owner: "22" }), perform)).status, "not_found");
-  assert.equal((await approvals.decide(press({ messageId: "43" }), perform)).status, "not_found");
   assert.deepEqual(calls, []);
   task.title = "Do not substitute text after preview";
   const result = await approvals.decide(press(), perform);
@@ -34,12 +33,12 @@ test("only the owner can approve the action on the delivered preview", async (t)
 
 test("cancel, edit and expired proposals do not execute", async (t) => {
   const { approvals, task, staged, press, expire } = setup(t);
-  approvals.publish(staged.id, "42");
+  approvals.publish(staged.id);
   const never = () => assert.fail("provider must not be called");
   assert.equal((await approvals.decide(press({ choice: "edit" }), never)).status, "cancelled");
   assert.equal((await approvals.decide(press(), never)).status, "cancelled");
   const next = approvals.stage("11", "test.task", task, "Task: Запросить смету");
-  approvals.publish(next.id, "43");
+  approvals.publish(next.id);
   expire();
   assert.equal((await approvals.decide(press({ id: next.id, messageId: "43" }), never)).status, "expired");
 });
@@ -47,7 +46,7 @@ test("cancel, edit and expired proposals do not execute", async (t) => {
 test("a second click cannot execute during the first click or after reopening the store", async (t) => {
   const { approvals, db, task, staged, press } = setup(t);
   assert.equal(approvals.stage("11", "test.task", task, "Task").id, staged.id);
-  approvals.publish(staged.id, "42");
+  approvals.publish(staged.id);
   let finish;
   const provider = new Promise((resolve) => { finish = resolve; });
   const first = approvals.decide(press(), () => provider);
@@ -61,7 +60,7 @@ test("a second click cannot execute during the first click or after reopening th
 
 test("an ambiguous provider failure is not retried", async (t) => {
   const { approvals, task, staged, press } = setup(t);
-  approvals.publish(staged.id, "42");
+  approvals.publish(staged.id);
   assert.equal((await approvals.decide(press(), () => { throw Error("timeout"); })).status, "uncertain");
   const repeated = approvals.stage("11", "test.task", task, "Task");
   assert.equal(repeated.status, "uncertain");

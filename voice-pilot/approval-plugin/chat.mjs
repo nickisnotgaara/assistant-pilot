@@ -39,15 +39,14 @@ export function pilotChat({ db, owner, actions, reads, send, now = Date.now }) {
     const { data, preview } = intent(kind, details, { object: verified?.address || verified?.name });
     const proposal = approvals.stage(owner, kind, data, preview);
     if (!proposal.isNew) return shown({ status: proposal.status, repeated: true });
+    // Published before the card is sent: a fast click must not race the status change.
+    if (!approvals.publish(proposal.id)) throw Error("Proposal expired before the preview");
     try {
-      const receipt = await send(preview, [[
+      await send(preview, [[
         { text: "Подтвердить", callback_data: `${prefix}:approve:${proposal.id}` },
         { text: "Исправить", callback_data: `${prefix}:edit:${proposal.id}` },
         { text: "Пропустить", callback_data: `${prefix}:skip:${proposal.id}` },
       ]]);
-      const deliveredTo = String(receipt?.chatId ?? receipt?.target?.id ?? "");
-      if (!/^\d+$/.test(String(receipt?.messageId ?? "")) || deliveredTo !== owner ||
-          !approvals.publish(proposal.id, String(receipt.messageId))) throw Error("Preview was not delivered");
     } catch (error) {
       approvals.discard(proposal.id);
       throw Error("Could not deliver the preview. Nothing changed.", { cause: error });
@@ -69,7 +68,7 @@ export function pilotChat({ db, owner, actions, reads, send, now = Date.now }) {
     const match = /^(approve|edit|skip):([0-9a-f]{32})$/.exec(ctx.callback.payload);
     if (!match) return { handled: true };
     const [, choice, id] = match;
-    const outcome = await approvals.decide({ owner, id, choice, messageId: String(ctx.callback.messageId) }, async (kind, data, actionId) => {
+    const outcome = await approvals.decide({ owner, id, choice }, async (kind, data, actionId) => {
       if (!Object.hasOwn(actions, kind) || !actions[kind].available()) {
         throw Object.assign(Error("Action unavailable"), { code: "STALE" });
       }

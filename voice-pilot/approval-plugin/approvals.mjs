@@ -13,7 +13,7 @@ export class Approvals {
       CREATE TABLE IF NOT EXISTS pilot_approvals (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
         preview TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
-        expires INTEGER NOT NULL, message_id TEXT, started INTEGER, result TEXT
+        expires INTEGER NOT NULL, started INTEGER, result TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS pilot_unrepeated
         ON pilot_approvals (owner, fingerprint) WHERE status IN (${active});
@@ -53,15 +53,15 @@ export class Approvals {
     return row.status;
   }
 
-  publish(id, messageId) {
+  publish(id) {
     return this.db.prepare(`
-      UPDATE pilot_approvals SET status = 'pending', message_id = ?
+      UPDATE pilot_approvals SET status = 'pending'
       WHERE id = ? AND status = 'draft' AND expires > ?
-    `).run(messageId, id, this.now()).changes === 1;
+    `).run(id, this.now()).changes === 1;
   }
 
   discard(id) {
-    this.db.prepare("UPDATE pilot_approvals SET status = 'cancelled' WHERE id = ? AND status = 'draft'").run(id);
+    this.db.prepare("UPDATE pilot_approvals SET status = 'cancelled' WHERE id = ? AND status IN ('draft','pending')").run(id);
   }
 
   pending(owner) {
@@ -75,11 +75,10 @@ export class Approvals {
     return this.db.prepare("INSERT INTO pilot_notices VALUES (?) ON CONFLICT DO NOTHING").run(key).changes === 1;
   }
 
-  async decide({ owner, id, messageId, choice }, perform) {
+  async decide({ owner, id, choice }, perform) {
     const row = this.db.prepare("SELECT * FROM pilot_approvals WHERE id = ? AND owner = ?").get(id, owner);
     if (!row) return { status: "not_found" };
     if (row.status === "draft") return { status: "unpublished" };
-    if (!messageId || row.message_id !== messageId) return { status: "not_found" };
     if (row.status !== "pending") {
       return { status: this.status(row), ...(row.result ? { result: JSON.parse(row.result) } : {}) };
     }
