@@ -9,9 +9,38 @@ from pathlib import Path
 
 SAMPLE_RATE = 16_000
 MAX_SECONDS = 120
+MODEL = "medium"
+
+# ffmpeg post-processing before the model: trim leading silence, raise quiet
+# recordings to roughly -18 dBFS, and resample to the model's 16 kHz mono input.
+PREPROCESS = (
+    "silenceremove=start_periods=1:start_duration=0.1:start_silence=0.01,"
+    "loudnorm=I=-18:TP=-2:LRA=11,"
+    f"aresample={SAMPLE_RATE},asetpts=N/SR/TB"
+)
+
+
+def model_dir(name: str = MODEL) -> Path:
+    from faster_whisper.utils import download_model
+
+    cached = Path(download_model(name, local_files_only=True))
+    if not (cached / "tokenizer.json").is_file():
+        raise ValueError(f"cached Whisper {name} model is missing tokenizer.json")
+    return cached
+
+
+def duration_seconds(path: str) -> float:
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(Path(path).resolve())],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    return float(probe.stdout.strip())
 
 
 def decode_pcm(path: str) -> bytes:
+    if duration_seconds(path) > MAX_SECONDS:
+        raise ValueError(f"audio exceeds {MAX_SECONDS} seconds")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
         fd = source.fileno()
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -22,34 +51,28 @@ def decode_pcm(path: str) -> bytes:
                 "-protocol_whitelist", "fd",
                 "-format_whitelist", "ogg,matroska,wav,mp3,flac,aac,mov",
                 "-fd", str(fd), "-i", "fd:", "-map", "0:a:0",
-                # Set timestamps by sample count, not by container metadata.
-                "-af", f"aresample={SAMPLE_RATE},asetpts=N/SR/TB", "-ac", "1",
+                "-af", PREPROCESS, "-ac", "1",
                 "-t", f"{MAX_SECONDS}.01", "-f", "s16le", "pipe:1",
             ],
             pass_fds=(fd,), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             check=True, timeout=20,
         ).stdout
     if not pcm:
-        raise ValueError("audio contains no samples")
+        return pcm
     if len(pcm) > MAX_SECONDS * SAMPLE_RATE * 2:
         raise ValueError(f"audio exceeds {MAX_SECONDS} seconds")
     return pcm
 
 
 def transcribe(pcm: bytes) -> str:
+    if not pcm:
+        return ""
     import numpy as np
     from faster_whisper import WhisperModel
-    from faster_whisper.utils import download_model
 
-    cached = Path(download_model("small", local_files_only=True))
-    # faster-whisper otherwise fetches a fallback tokenizer even in local-only mode.
-    if not (cached / "tokenizer.json").is_file():
-        raise ValueError("cached Whisper small model is missing tokenizer.json")
-    model = WhisperModel(str(cached), device="cpu", compute_type="int8", local_files_only=True)
+    model = WhisperModel(str(model_dir()), device="cpu", compute_type="int8", local_files_only=True)
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-    _, _, scores = model.detect_language(audio)
-    language, _ = max((score for score in scores if score[0] in {"en", "ru"}), key=lambda score: score[1])
-    segments, _ = model.transcribe(audio, language=language, task="transcribe", vad_filter=True)
+    segments, _ = model.transcribe(audio, language=None, task="transcribe", vad_filter=True)
     return " ".join(segment.text.strip() for segment in segments).strip()
 
 
@@ -58,7 +81,7 @@ def main() -> None:
         sys.exit("Usage: python3 scripts/transcribe-voice.py <local-audio-path>")
     try:
         text = transcribe(decode_pcm(sys.argv[1]))
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, ValueError):
         sys.exit("transcribe-voice: unsupported or invalid audio")
     except subprocess.TimeoutExpired:
         sys.exit("transcribe-voice: audio decoding timed out")

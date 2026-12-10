@@ -16,6 +16,12 @@ if [[ -f "$root/.env" ]]; then
     set +a
 fi
 
+# systemd units start without the interactive PATH; find Node/OpenClaw if needed.
+if ! command -v openclaw >/dev/null && [[ -d "$HOME/.nvm/versions/node" ]]; then
+    node_bin="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"
+    [[ -n "$node_bin" ]] && export PATH="$node_bin:$PATH"
+fi
+
 command -v openclaw >/dev/null
 command -v ffmpeg >/dev/null
 : "${PILOT_VOICE_TELEGRAM_ID:?Set the numeric Telegram ID of the tester}"
