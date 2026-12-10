@@ -4,6 +4,8 @@ wazzup-ingest/.processed
 wazzup-ingest/.cloudflared.log
 .env
 .env.*
+!/.env.example
+/.pilot/
 
 # Данные клиентов (реестры, переписки, расходы) — бэкапить отдельно
 ledger/

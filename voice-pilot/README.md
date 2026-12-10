@@ -10,8 +10,14 @@
 - OpenClaw 2026.11.8 или новее и установленный провайдер DeepSeek:
   `openclaw plugins install npm:@openclaw/deepseek-provider`
 - `ffmpeg` с протоколом `fd` в `PATH` (проверь `ffmpeg -protocols`).
-- Python 3 с `faster-whisper==1.2.1` и скачанной многоязычной моделью `small`:
-  `python3 -c 'from faster_whisper.utils import download_model; download_model("small")'`
+- Python 3. Подготовь распознавание из корня репозитория:
+
+  ```bash
+  python3 -m venv .venv
+  .venv/bin/python -m pip install 'faster-whisper==1.2.1'
+  .venv/bin/python -c 'from faster_whisper.utils import download_model; download_model("small")'
+  ```
+
 - Отдельный тестовый Telegram-бот и числовой Telegram ID единственного тестировщика.
 
 Аудио распознаётся на машине Gateway и не уходит в сервис распознавания. В DeepSeek
@@ -21,17 +27,31 @@
 
 ## Запуск
 
-```bash
-export PILOT_VOICE_TELEGRAM_ID=12345678
-export TELEGRAM_BOT_TOKEN=...
-export DEEPSEEK_API_KEY=...
-export OPENCLAW_GATEWAY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-bash scripts/start-approval-pilot.sh /абсолютный/путь/к/новому/каталогу
-```
+1. Скопируй `.env.example` в `.env` в корне репозитория. Заполни Telegram ID, токен бота
+   и ключ DeepSeek в `.env`, не в шаблоне. Ограничь доступ командой `chmod 600 .env`.
+2. Из корня репозитория запусти:
 
-Скрипт создаёт каталог, копирует тестовый объект, подключает плагин подтверждений и
-запускает Gateway на порту `18819`. Существующий Gateway не перезапускается. Остановить:
-`Ctrl+C`.
+   ```bash
+   bash scripts/start-approval-pilot.sh
+   ```
+
+Скрипт создаёт `.pilot/` в репозитории, подключает плагин подтверждений и запускает Gateway
+на `127.0.0.1:18819`. Основной профиль `~/.openclaw` не меняется. Останови пилот через `Ctrl+C`.
+Не запускай второй Gateway с тем же токеном Telegram. Чтобы проверить настройки без запуска
+бота, используй `bash scripts/start-approval-pilot.sh --check`.
+
+| Что изменить | Где |
+| --- | --- |
+| Ключи и аккаунты | `.env` |
+| Правила поведения | `voice-pilot/workspace/APPROVAL-AGENTS.md` |
+| Настройки OpenClaw | `voice-pilot/openclaw.json` и `voice-pilot/approval-config.json` |
+| Список объектов текущего пилота | `.pilot/workspace/objects.json` |
+
+После правок останови и снова запусти скрипт. Он обновит конфигурацию и инструкции, но
+сохранит существующий список объектов, SQLite, историю и логи в `.pilot/`. `.env`, `.venv/`
+и `.pilot/` не входят в Git. Для чистого запуска на сервере перенеси репозиторий и создай
+новый `.env`. Если пилот уже запущен со старым абсолютным путём к данным, сначала сделай
+резервную копию; запуск без аргументов открывает новый профиль в `.pilot/`.
 
 ## Сервисы
 
@@ -67,16 +87,14 @@ bash scripts/start-approval-pilot.sh /абсолютный/путь/к/ново�
 ## Автопроверки
 
 ```bash
-node --test tests/test_approvals.mjs tests/test_pilot_chat.mjs tests/test_pilot_notices.mjs \
-  tests/test_local_actions.mjs tests/test_remote_actions.mjs
-python3 -m unittest discover -s tests -p 'test_*.py'
-python3 tests/voice_readonly.py
-python3 tests/voice_approval_e2e.py
+bash scripts/check-pilot.sh
 ```
 
-`voice_approval_e2e.py` поднимает OpenClaw с локальной заглушкой Telegram и модели. Он
-проверяет, что карточка доставлена, чужое нажатие и пропуск ничего не записали, а одно
-нажатие владельца создало ровно одну запись.
+Команда запускает все офлайн-проверки без ключей и сети и печатает отчёт.
+
+- `tests/check-capabilities.mjs` перебирает все 19 действий и 13 чтений. Для каждого действия: карточка, «Подтвердить», ровно один эффект. Повторный клик, «Пропустить» и клик чужого дают ноль эффектов. Списки берутся из кода, поэтому новое действие без сценария останавливает проверку.
+- `tests/voice_approval_e2e.py` поднимает OpenClaw с локальными заглушками Telegram и модели. Проверяет карточки, чужое нажатие, Mail.ru и голосовые на русском и английском.
+- Остальные наборы проверяют логику подтверждений, реестр, сервисы, почту, распознавание и приёмник Wazzup.
 
 ## Что не проверено
 
