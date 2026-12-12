@@ -1,13 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 
 const active = "'draft','pending','executing','done','uncertain'";
-const repeatable = new Set(["digest.schedule", "digest.pause", "amo.move", "calendar.update", "singularity.update", "drive.move"]);
+const repeatable = new Set(["digest.schedule", "digest.pause", "amo.move", "calendar.update", "singularity.update", "drive.move", "drive.zip", "budget.plan", "object.link", "wazzup.connect"]);
 
 export class Approvals {
   constructor(db, { now = Date.now, ttlMs = 30 * 60_000 } = {}) {
     this.db = db;
     this.now = now;
     this.ttl = ttlMs;
+    this.sending = new Set();
     db.exec(`
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS pilot_approvals (
@@ -66,13 +67,29 @@ export class Approvals {
 
   pending(owner) {
     return this.db.prepare(`
-      SELECT preview FROM pilot_approvals
+      SELECT id, preview, expires FROM pilot_approvals
       WHERE owner = ? AND status = 'pending' AND expires > ? ORDER BY expires DESC LIMIT 8
-    `).all(owner, this.now()).map((row) => row.preview);
+    `).all(owner, this.now());
   }
 
-  claimNotice(key) {
-    return this.db.prepare("INSERT INTO pilot_notices VALUES (?) ON CONFLICT DO NOTHING").run(key).changes === 1;
+  lastWazzupConnection(owner) {
+    return this.db.prepare(`
+      SELECT id, started FROM pilot_approvals
+      WHERE owner = ? AND kind = 'wazzup.connect' AND status = 'done' ORDER BY started DESC LIMIT 1
+    `).get(owner);
+  }
+
+  async deliverNotice(key, send) {
+    if (this.sending.has(key) || this.db.prepare("SELECT 1 FROM pilot_notices WHERE key=?").get(key)) return false;
+    this.sending.add(key);
+    try {
+      const receipt = await send();
+      if (!receipt?.messageId) throw Error("Telegram не подтвердил уведомление");
+      this.db.prepare("INSERT OR IGNORE INTO pilot_notices VALUES (?)").run(key);
+      return true;
+    } finally {
+      this.sending.delete(key);
+    }
   }
 
   async decide({ owner, id, choice }, perform) {

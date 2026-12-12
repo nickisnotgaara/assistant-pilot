@@ -1,4 +1,5 @@
 {
+  "agents": { "defaults": { "skipBootstrap": true } },
   "channels": {
     "telegram": { "capabilities": { "inlineButtons": "dm" } }
   },

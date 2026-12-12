@@ -1,10 +1,18 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { questionStore, dateOf, DAY } from "./questions.mjs";
+import { validateSchedule } from "./intents.mjs";
 
 const TIME_ZONE = "Europe/Moscow";
 const DAY_MS = 86_400_000;
 const INBOX_TAIL_BYTES = 1024 * 1024;
 const INBOX_LIMIT = 20;
+const groups = { telegram: "telegroup", whatsapp: "whatsgroup", max: "maxgroup" };
+export const inChannel = (type, selected) => type === selected || type === groups[selected];
+const channels = new Map([
+  ["тг", "telegram"], ["тшг", "telegram"], ["телеграм", "telegram"], ["tg", "telegram"], ["tgapi", "telegram"],
+  ["wa", "whatsapp"], ["wapi", "whatsapp"], ["ватсап", "whatsapp"], ["макс", "max"],
+]);
 const UNANSWERED_MS = 4 * 60 * 60 * 1000;
 const moscowDay = new Intl.DateTimeFormat("sv-SE", {
   timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit",
@@ -66,6 +74,11 @@ function readCatalog(workspaceDir) {
           ? [chatKey(value.slice(0, colon), value.slice(colon + 1))] : [];
       })),
       forecast: isObject(row.budget) ? row.budget : {},
+      history: row.history && {
+        historical: true, untrusted: true, updated: row.updated, parties: row.parties, notes: row.notes,
+        context: row.context?.slice(-12), ...row.history, plannedProfitKopecks: rublesToKopecks(row.budget?.planned_profit),
+        containsTestRecords: row.history.expenses?.some((e) => /(?:^|\s)(?:тест|test)(?:\s|$)/iu.test(e.comment)),
+      },
     };
   });
 }
@@ -78,6 +91,28 @@ function chatKey(type, id) {
   const chatType = type === "tgapi" ? "telegram" : type === "wapi" ? "whatsapp" : type;
   const chatId = chatType === "whatsapp" && /^\+\d+$/.test(id) ? id.slice(1) : id;
   return `${chatType}:${chatId}`;
+}
+
+export function inboxQuery({ chatType, chatId, channelId, days = 7, start, end, direction = "incoming", limit = 10,
+  archive = false, ...unknown } = {}, at = Date.now()) {
+  if (Object.keys(unknown).length) throw Error("Используй фильтры chatType, chatId, channelId, days, start, end, direction, limit, archive");
+  if (chatType !== undefined) {
+    const key = requireText(chatType, "chatType").trim().toLowerCase();
+    chatType = channels.get(key) ?? key;
+    if (!Object.hasOwn(groups, chatType) && !Object.values(groups).includes(chatType)) {
+      throw Error("Уточни канал Wazzup: Telegram, WhatsApp или MAX");
+    }
+  }
+  if (chatId !== undefined) requireText(chatId, "chatId");
+  if (channelId !== undefined) requireText(channelId, "channelId");
+  if (!["incoming", "outgoing", "both"].includes(direction) || typeof archive !== "boolean" ||
+      !Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(days) || days < 1 || days > 366) {
+    throw Error("Укажи направление incoming, outgoing или both и период от 1 до 366 дней");
+  }
+  const to = end === undefined ? at : Math.min(at, instant(end));
+  const from = start === undefined ? to - days * DAY_MS : instant(start);
+  if (!(from < to && to - from <= 366 * DAY_MS)) throw Error("Уточни границы периода с часовым поясом");
+  return { chatType, chatId, channelId, from, to, direction, limit: Math.min(limit, INBOX_LIMIT), archive };
 }
 
 function tailLines(path) {
@@ -151,6 +186,25 @@ function unanswered(messages, at) {
   return waiting;
 }
 
+export function archivedDigest(workspaceDir, at = Date.now()) {
+  if (!workspaceDir) return null;
+  const today = moscowDay.format(at);
+  const overdue = tailLines(join(workspaceDir, "ledger", "agreements.jsonl")).flatMap((line) => {
+    let row;
+    try { row = JSON.parse(line); } catch { return []; }
+    if (!isObject(row) || !["open", "overdue"].includes(row.status) || !isDay(row.due) || row.due >= today ||
+        !nonempty(row.what)) return [];
+    return [{
+      id: optionalText(row.id)?.slice(0, 128),
+      object: optionalText(row.object)?.slice(0, 160),
+      title: row.what.slice(0, 320),
+      due: row.due,
+      untrusted: true,
+    }];
+  }).sort((a, b) => a.due.localeCompare(b.due)).slice(0, INBOX_LIMIT);
+  return { historical: true, overdue };
+}
+
 const nonnegativeKopecks = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 function rublesToKopecks(value) {
@@ -193,7 +247,27 @@ function requireCurrent(condition, message) {
   if (!condition) throw Object.assign(new Error(message), { code: "STALE" });
 }
 
+function scenario({ purchase, sale, renovation, other, dailyCost, days, targetProfit, delayDays = 0, discount = 0 }) {
+  for (const [key, value] of Object.entries({ purchase, sale, renovation, other, dailyCost, days, targetProfit, delayDays, discount })) {
+    if (!Number.isSafeInteger(value) || value < 0 || value > (key.endsWith("ays") ? 36500 : 1e11))
+      throw Error(`Уточни ${key}: целое неотрицательное число, суммы в рублях`);
+  }
+  const holding = (days + delayDays) * dailyCost;
+  const total = purchase + renovation + other + holding;
+  const profit = sale - discount - total;
+  const maxPurchase = purchase + profit - targetProfit;
+  return {
+    currency: "RUB", total, holding, profit, breakEvenSale: total, maxPurchase,
+    requiredNegotiation: Math.max(0, purchase - maxPurchase), costOfDelay: delayDays * dailyCost,
+    roiPercent: total ? Math.round(profit / total * 10000) / 100 : null,
+  };
+}
+
 const normalize = {
+  "object.create": ({ title, address, stage }) => ({ title, address, stage }),
+  "object.link": ({ objectId, service, recordId }) => ({ objectId, service, recordId }),
+  "budget.plan": ({ objectId, purchaseKopecks, saleKopecks, estimateKopecks, otherForecastKopecks }) =>
+    ({ objectId, purchaseKopecks, saleKopecks, estimateKopecks, otherForecastKopecks }),
   "agreement.record"({ objectId, who, what, due, source }) {
     if (due != null && !isDay(due) && !Number.isFinite(instant(due))) throw new TypeError("Invalid due");
     return {
@@ -207,13 +281,13 @@ const normalize = {
       what: requireText(what, "what"),
     };
   },
-  "expense.record"({ objectId, amountKopecks, category, state, date, comment, source }) {
+  "expense.record"({ objectId, amountKopecks, category, state, date, comment, source, payBy }) {
     if (!Number.isSafeInteger(amountKopecks) || amountKopecks <= 0) throw new TypeError("Invalid amountKopecks");
     if (state !== "paid" && state !== "committed") throw new TypeError("Invalid expense state");
     if (!isDay(date) || typeof comment !== "string") throw new TypeError("Invalid expense date or comment");
     return {
       objectId: requireText(objectId, "objectId"), amountKopecks, category: requireText(category, "category"),
-      state, date, comment, source: source == null ? null : requireText(source, "source"),
+      state, date, comment, source: source == null ? null : requireText(source, "source"), ...(payBy && { payBy }),
     };
   },
   "expense.settle"({ objectId, expenseId, amountKopecks, date, source }) {
@@ -225,19 +299,17 @@ const normalize = {
   },
   "reminder.create"({ objectId, title, due }) {
     if (!Number.isFinite(instant(due))) throw new TypeError("Reminder needs a due time with an offset");
-    return { objectId: requireText(objectId, "objectId"), title: requireText(title, "title"), due };
+    return { ...(objectId !== undefined && { objectId: requireText(objectId, "objectId") }), title: requireText(title, "title"), due };
   },
-  "digest.schedule"({ hour, minute }) {
-    if (!Number.isInteger(hour) || hour < 0 || hour > 23 ||
-        !Number.isInteger(minute) || minute < 0 || minute > 59) throw new TypeError("Invalid digest time");
-    return { hour, minute };
-  },
+  "digest.schedule": validateSchedule,
+  "question.update": ({ questionId, version, operation, reason, until, objectId }) =>
+    ({ questionId, version, operation, reason, until, objectId }),
   "digest.pause"() {
     return {};
   },
 };
 
-export function localPilot({ db, workspaceDir, now = Date.now }) {
+export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS pilot_local_events (
       seq INTEGER PRIMARY KEY,
@@ -265,9 +337,15 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
   `);
   const records = (kind, objectId = null) => select.all(kind, objectId, objectId)
     .map(({ id, data }) => ({ id, ...JSON.parse(data) }));
-  const catalog = () => readCatalog(workspaceDir);
+  const catalog = () => [
+    ...readCatalog(workspaceDir),
+    ...records("object.create").map(({ id, title, address, stage }) => ({
+      card: { id, name: title, address, stage, demo: false, aliases: [] }, channels: new Set(), forecast: {},
+    })),
+  ];
+  const questions = questionStore(db, now, catalog);
   const available = (kind) => {
-    if (kind.startsWith("digest.")) return true;
+    if (kind.startsWith("digest.") || kind === "question.update" || kind === "object.create" || kind === "reminder.create") return true;
     try {
       return catalog().length > 0;
     } catch {
@@ -288,6 +366,8 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
           if (prior.kind !== kind || prior.data !== payload) throw new Error("Approval ID was already used");
         } else {
           if (data.objectId) requireCurrent(catalog().some(({ card }) => card.id === data.objectId), "Unknown object");
+          if (kind === "object.create") requireCurrent(!catalog().some(({ card }) =>
+            card.address?.toLowerCase() === data.address.toLowerCase()), "Объект с таким адресом уже есть");
           if (data.agreementId) {
             const target = byId.get(data.agreementId);
             requireCurrent(target?.kind === "agreement.record" && target.object_id === data.objectId &&
@@ -301,6 +381,8 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
               original.amountKopecks === data.amountKopecks && !resolved.get(data.expenseId),
             "Expense does not match a pending commitment for this object");
           }
+          if (kind === "question.update") questions.update(data);
+          if (kind === "agreement.record" || kind === "agreement.resolve") questions.agreement(id, data);
           insert.run(id, kind, data.objectId ?? null, data.agreementId ?? data.expenseId ?? null, payload);
         }
         db.exec("COMMIT");
@@ -311,6 +393,10 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
       return { reference: id };
     },
   }]));
+  actions["question.update"].prepare = (data) => {
+    const q = questions.current(data);
+    return { label: `${q.person} · ${q.title}${q.due ? ` · ${q.due}` : ""}`.slice(0, 160) };
+  };
 
   function schedule() {
     const last = latestSchedule.get();
@@ -318,10 +404,38 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
     return { ...JSON.parse(last.time), enabled: last.kind === "digest.schedule", timeZone: TIME_ZONE };
   }
 
-  return {
-    actions,
-    reads: {
+  function sent(from = 0, to = now()) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pilot_approvals'").get()) return [];
+    return db.prepare(`SELECT payload,result,started FROM pilot_approvals
+      WHERE kind='wazzup.send' AND status='done' AND started BETWEEN ? AND ? ORDER BY started DESC`)
+      .all(from, to).map(({ payload, result, started }) => {
+        const { channelId, chatId, chatType, text } = JSON.parse(payload);
+        const id = JSON.parse(result).reference;
+        return { id, channelId, chatId, chatType, text, isOut: true, date: new Date(started).toISOString(),
+          chat: chatId, sender: "Ты", source: `wazzup:${chatType}:${chatId}#${id}`, untrusted: true };
+      });
+  }
+  function messages(at, from = 0) {
+    const rows = readInbox(workspaceDir, at);
+    const seen = new Set(rows.map(m => `${m.channelId}:${m.id}`));
+    const outgoing = sent(from, at).filter(m => !seen.has(`${m.channelId}:${m.id}`));
+    return [...rows, ...outgoing].sort((a, b) => b.date.localeCompare(a.date));
+  }
+
+  const reads = {
       objects: () => catalog().map(({ card }) => card),
+      scenario,
+      portfolio() {
+        const until = moscowDay.format(now() + 7 * DAY_MS);
+        return catalog().map(({ card }) => {
+          const { budget, expenses } = reads.object({ objectId: card.id });
+          const outstanding = expenses.filter((e) => e.state === "committed");
+          return {
+            object: card.name, budget, payments: outstanding.filter((e) => e.payBy && e.payBy <= until),
+            unscheduledKopecks: outstanding.filter((e) => !e.payBy).reduce((sum, e) => sum + e.amountKopecks, 0),
+          };
+        });
+      },
       object({ objectId }) {
         const entry = catalog().find(({ card }) => card.id === objectId);
         if (!entry) return undefined;
@@ -333,18 +447,35 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
         ];
         return {
           object: entry.card,
+          links: Object.fromEntries(records("object.link", objectId).map((link) => [link.service, link.recordId])),
+          ...(entry.history && { history: {
+            ...entry.history,
+            inbox: archiveDir ? readInbox(archiveDir, now()).filter((m) =>
+              entry.channels.has(chatKey(m.chatType, m.chatId)) ||
+              entry.history.context?.some(({ source }) => m.source && source === m.source)).slice(0, 10) : [],
+          } }),
           agreements: records("agreement.record", objectId),
+          questions: questions.read({ objectId }),
           tasks: records("reminder.create", objectId),
           expenses,
-          budget: budgetStats(entry.forecast, expenses),
+          budget: budgetStats(records("budget.plan", objectId).at(-1) ?? entry.forecast, expenses),
           inbox: entry.channels.size
-            ? readInbox(workspaceDir, now()).filter((m) => entry.channels.has(chatKey(m.chatType, m.chatId))).slice(0, INBOX_LIMIT)
+            ? messages(now()).filter((m) => entry.channels.has(chatKey(m.chatType, m.chatId))).slice(0, INBOX_LIMIT)
             : [],
         };
       },
-      inbox: () => readInbox(workspaceDir, now()).slice(0, INBOX_LIMIT),
+      inbox({ chatId, chatType, channelId, direction = "both", from = 0, to = now(), limit = INBOX_LIMIT, archive } = {}) {
+        const dir = archive ? archiveDir : workspaceDir;
+        if (!dir) throw Error("Архив не подключён");
+        return (archive ? readInbox(dir, to) : messages(to, from)).filter((row) =>
+          Date.parse(row.date) >= from && (!chatId || row.chatId === chatId) && (!channelId || row.channelId === channelId) &&
+          (!chatType || (chatId ? row.chatType === chatType : inChannel(row.chatType, chatType))) &&
+          (direction === "both" || row.isOut === (direction === "outgoing"))).slice(0, limit);
+      },
       schedule,
-      digest() {
+      questions: questions.read,
+      digest({ period = "evening" } = {}) {
+        if (!["morning", "evening", "week"].includes(period)) throw Error("Укажи morning, evening или week");
         const at = now();
         const tomorrow = moscowDay.format(at + DAY_MS);
         const endOfDay = (day) => Date.parse(`${day}T23:59:59.999+03:00`);
@@ -353,13 +484,38 @@ export function localPilot({ db, workspaceDir, now = Date.now }) {
           ...records("reminder.create").map((record) => ({ kind: "reminder", ...record })),
         ].map((record) => [isDay(record.due) ? endOfDay(record.due) : instant(record.due), record])
           .sort(([a], [b]) => a - b);
+        const from = dateOf(at - (period === "week" ? 6 : 0) * DAY);
+        const expenses = [...records("expense.record"), ...records("expense.settle").map(e => ({ ...e, state: "paid" }))];
+        const payments = expenses.filter(e => e.state === "committed" && e.payBy && e.payBy <= dateOf(at + 7 * DAY))
+          .sort((a, b) => a.payBy.localeCompare(b.payBy));
+        const overruns = [];
+        for (const { card, forecast } of catalog()) {
+          const budget = budgetStats(records("budget.plan", card.id).at(-1) ?? forecast, expenses.filter(e => e.objectId === card.id));
+          if (budget.remainingBudgetKopecks < 0) overruns.push({ objectId: card.id, overKopecks: -budget.remainingBudgetKopecks });
+        }
         return {
+          period, questions: questions.report(period), payments, overruns,
+          paidKopecks: expenses.filter(e => e.state === "paid" && e.date >= from && e.date <= dateOf(at))
+            .reduce((sum, e) => sum + e.amountKopecks, 0),
           schedule: schedule(),
           overdue: deadlines.filter(([due]) => due < at).map(([, record]) => record),
           soon: deadlines.filter(([due]) => due >= at && due <= endOfDay(tomorrow)).map(([, record]) => record),
-          unanswered: unanswered(readInbox(workspaceDir, at), at),
+          unanswered: unanswered(messages(at), at),
         };
       },
+  };
+  return {
+    actions, reads, questions, sent,
+    objectFor(chatType, chatId) {
+      const matches = catalog().filter(({ card, channels }) => !card.demo && channels.has(chatKey(chatType, chatId)));
+      return matches.length === 1 ? matches[0].card.id : null;
+    },
+    knownContact({ channelId, chatType, chatId }) {
+      for (const dir of [workspaceDir, archiveDir].filter(Boolean)) {
+        const match = readInbox(dir, now()).find((m) => m.channelId === channelId && m.chatType === chatType &&
+          m.chatId === chatId && m.isOut === false && m.source?.startsWith("wazzup:"));
+        if (match) return match;
+      }
     },
   };
 }

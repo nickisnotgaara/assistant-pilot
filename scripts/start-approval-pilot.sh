@@ -3,6 +3,13 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 check=false
+if [[ "${1:-}" == --connections ]]; then
+    cd "$root"
+    set -a
+    source .env
+    set +a
+    exec node scripts/check-connections.mjs
+fi
 if [[ "${1:-}" == --check ]]; then
     check=true
     shift
@@ -51,6 +58,8 @@ export PILOT_VOICE_WORKSPACE="$state/workspace" PILOT_APPROVAL_DB="$state/approv
 export PILOT_VOICE_TRANSCRIBER="$root/scripts/transcribe-voice.py"
 export PILOT_APPROVAL_PLUGIN="$root/voice-pilot/approval-plugin"
 export PILOT_MAIL_SCRIPT="$root/scripts/pilot-mail.py"
+export PILOT_EXPORT_SCRIPT="$root/scripts/export-sheet.py"
+export PILOT_DOCUMENT_SCRIPT="$root/scripts/read-document.py"
 
 if [[ -z "${OPENCLAW_GATEWAY_TOKEN:-}" ]]; then
     if [[ ! -s "$state/gateway.token" ]]; then
@@ -60,7 +69,9 @@ if [[ -z "${OPENCLAW_GATEWAY_TOKEN:-}" ]]; then
 fi
 
 mkdir -p "$PILOT_VOICE_WORKSPACE"
-if [[ ! -e "$PILOT_VOICE_WORKSPACE/objects.json" ]]; then
+if [[ -n "${PILOT_ARCHIVE_WORKSPACE:-}" && $# = 0 ]]; then
+    "$python" "$root/scripts/prepare-workspace.py"
+elif [[ ! -e "$PILOT_VOICE_WORKSPACE/objects.json" ]]; then
     cp "$root/voice-pilot/workspace/objects.json" "$PILOT_VOICE_WORKSPACE/objects.json"
 fi
 

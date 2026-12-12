@@ -1,4 +1,12 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { isAbsolute, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
+import { singularityMcp } from "./singularity.mjs";
+import { driveZip } from "./zip.mjs";
 
 const CALENDAR = "https://www.googleapis.com/calendar/v3";
 const DRIVE = "https://www.googleapis.com/drive/v3";
@@ -6,7 +14,7 @@ const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me";
 const SINGULARITY = "https://api.singularity-app.com/v2";
 const WAZZUP = "https://api.wazzup24.com/v3";
 const FOLDER = "application/vnd.google-apps.folder";
-const FILE_FIELDS = "id,name,mimeType,parents,trashed,driveId,webViewLink";
+const FILE_FIELDS = "id,name,mimeType,parents,trashed,driveId,webViewLink,size,modifiedTime";
 const EVENT_FIELDS = "id,summary,start,end,status,etag,htmlLink";
 
 function requireThat(condition, message) {
@@ -89,7 +97,7 @@ function providerLink(value, allowed) {
 
 function client(fetchImpl, provider, base, token) {
   const available = () => Boolean(base && matches(token, /^[\x21-\x7E]+$/u) && typeof fetchImpl === "function");
-  async function request(path, { method = "GET", query = {}, body, etag, allowEmpty = false } = {}) {
+  async function request(path, { method = "GET", query = {}, body, etag, allowEmpty = false, array = false } = {}) {
     requireThat(available(), `${provider} is not configured`);
     const url = new URL(`${base}${path}`);
     for (const [key, value] of Object.entries(query)) {
@@ -116,14 +124,14 @@ function client(fetchImpl, provider, base, token) {
       if (status === 412) requireCurrent(false, `${provider} record changed before the write (HTTP 412)`);
       throw new Error(`${provider} HTTP ${status}${status >= 500 ? uncertain : ""}`);
     }
-    if (response.status === 204 && allowEmpty && !writing) return { data: null };
+    if (allowEmpty && (response.status === 204 || writing)) return { data: null };
     let data;
     try {
       data = await response.json();
     } catch {
       throw new Error(`${provider} returned invalid JSON${uncertain}`);
     }
-    requireThat(data && typeof data === "object" && !Array.isArray(data) && !data.error,
+    requireThat(data && typeof data === "object" && Array.isArray(data) === array && !data.error,
       `${provider} returned an invalid response${uncertain}`);
     return { data, etag: response.headers?.get?.("etag") };
   }
@@ -134,11 +142,15 @@ function clients(env, fetchImpl) {
   const subdomain = env.AMOCRM_SUBDOMAIN;
   const amoOrigin = matches(subdomain, /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu)
     ? `https://${subdomain.toLowerCase()}.amocrm.ru` : undefined;
+  const google = (service, base) => !env.GOOGLE_ACCESS_TOKEN && env.PILOT_GOG_BIN
+    ? gogClient(env, service) : client(fetchImpl, service, base, env.GOOGLE_ACCESS_TOKEN);
   return {
-    singularity: client(fetchImpl, "Singularity", SINGULARITY, env.SINGULARITY_TOKEN),
-    calendar: client(fetchImpl, "Calendar", CALENDAR, env.GOOGLE_ACCESS_TOKEN),
-    gmail: client(fetchImpl, "Gmail", GMAIL, env.GOOGLE_ACCESS_TOKEN),
-    drive: client(fetchImpl, "Drive", DRIVE, env.GOOGLE_ACCESS_TOKEN),
+    singularity: env.PILOT_SINGULARITY_OAUTH_DB
+      ? singularityMcp(env.PILOT_SINGULARITY_OAUTH_DB, fetchImpl)
+      : client(fetchImpl, "Singularity", SINGULARITY, env.SINGULARITY_TOKEN),
+    calendar: google("Calendar", CALENDAR),
+    gmail: google("Gmail", GMAIL),
+    drive: google("Drive", DRIVE),
     amo: client(fetchImpl, "amoCRM", amoOrigin && `${amoOrigin}/api/v4`, env.AMOCRM_ACCESS_TOKEN),
     wazzup: client(fetchImpl, "Wazzup", WAZZUP, env.WAZZUP_API_KEY),
     amoOrigin,
@@ -192,7 +204,7 @@ function singularityActions(service) {
       if (expectedDue !== null) checkedTime(expectedDue, "expectedDue");
       const current = await openTask(service, path, taskId);
       const matchingDue = expectedDue === null ? current.start == null : instant(current.start) === instant(expectedDue);
-      requireCurrent(current.checked === 0 && matchingDue && (expectedTitle === undefined || current.title === expectedTitle),
+      requireCurrent(current.checked === 0 && matchingDue && current.title === (expectedTitle ?? title),
         "Singularity task changed since it was proposed");
       const { data } = await service.request(path, { method: "PATCH", body });
       requireThat(data.id === taskId, "Singularity returned a different task");
@@ -360,7 +372,7 @@ function amoActions(service, origin, routes) {
   };
 }
 
-function wazzupAction(service, routes) {
+function wazzupAction(service, routes, knownContact) {
   const chatTypes = new Set(["whatsapp", "whatsgroup", "viber", "instagram", "telegram", "telegroup", "vk", "avito", "max", "maxgroup"]);
   const key = ({ channelId, chatType, chatId }) => JSON.stringify([channelId, chatType, chatId]);
   const allowed = configuredRoutes(routes, (r) =>
@@ -368,8 +380,13 @@ function wazzupAction(service, routes) {
       && chatTypes.has(r.chatType) && matches(r.chatId, /^[A-Za-z0-9_.:@+-]{1,256}$/u)
       && (!["whatsapp", "viber"].includes(r.chatType) || /^\d+$/u.test(r.chatId))
       && (r.chatType !== "instagram" || !r.chatId.startsWith("@")), key);
-  return action(service, async ({ channelId, chatType, chatId, text: message }, id) => {
-    requireThat(allowed.has(key({ channelId, chatType, chatId })), "Wazzup recipient route is not allowed");
+  function verify(route) {
+    const contact = knownContact?.(route);
+    requireThat(contact || (!knownContact && allowed.has(key(route))), "Wazzup recipient route is not allowed");
+    return contact;
+  }
+  const send = action(service, async ({ channelId, chatType, chatId, text: message }, id) => {
+    verify({ channelId, chatType, chatId });
     text(message, "text", 10_000);
     requireThat(!/^\s*@template:/iu.test(message), "Wazzup message templates are not supported");
     const { data } = await service.request("/message", {
@@ -377,7 +394,55 @@ function wazzupAction(service, routes) {
     });
     requireThat(data.chatId === chatId && typeof data.messageId === "string", "Wazzup did not confirm the approved recipient");
     return receipt(data.messageId);
-  }, allowed.size > 0);
+  }, allowed.size > 0 || Boolean(knownContact));
+  send.prepare = (data) => ({ label: verify(data)?.chat });
+  return send;
+}
+
+function receiver(env) {
+  try {
+    const dir = env.PILOT_WAZZUP_DIR;
+    const pinned = env.PILOT_WAZZUP_ORIGIN;
+    const origin = pinned || readFileSync(join(dir, "origin"), "utf8").trim();
+    const { wazzup } = JSON.parse(readFileSync(join(dir, "receiver.json"), "utf8"));
+    const allowed = pinned ? /^https:\/\/(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(origin)
+      : /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(origin);
+    if (allowed && /^[\da-f]{64}$/.test(wazzup.webhook_secret)) {
+      return { origin, url: `${origin}/hooks/wazzup/${wazzup.webhook_secret}` };
+    }
+  } catch {}
+  return null;
+}
+
+function connectInbox(service, env, fetchImpl) {
+  async function inspect() {
+    const target = receiver(env);
+    requireCurrent(target, "Приёмник Wazzup пока недоступен");
+    const { data } = await service.request("/webhooks");
+    const current = data.webhooksUri ? new URL(data.webhooksUri).hostname : "не подключён";
+    requireCurrent(data.subscriptions?.messagesAndStatuses === true, "В Wazzup отключена подписка на сообщения");
+    const health = await fetchImpl(`${target.origin}/healthz`, { redirect: "error", signal: AbortSignal.timeout(8000) });
+    requireCurrent(health.ok && (await health.json()).ok, "Приёмник не ответил");
+    return {
+      target, data, label: `${current} → ${new URL(target.origin).hostname}`,
+      snapshot: createHash("sha256").update(JSON.stringify([data.webhooksUri, data.subscriptions, target.url])).digest("hex"),
+    };
+  }
+  const connect = action(service, async ({ snapshot }) => {
+    const current = await inspect();
+    requireCurrent(snapshot === current.snapshot, "Адрес приёмника изменился");
+    await service.request("/webhooks", { method: "PATCH", body: {
+      webhooksUri: current.target.url, subscriptions: current.data.subscriptions,
+    }, allowEmpty: true });
+    const { data } = await service.request("/webhooks");
+    requireThat(data.webhooksUri === current.target.url && data.subscriptions?.messagesAndStatuses, "Wazzup не подтвердил адрес");
+    return receipt("wazzup-inbox");
+  }, Boolean(env.PILOT_WAZZUP_DIR));
+  connect.prepare = async () => {
+    const { label, snapshot } = await inspect();
+    return { label, snapshot };
+  };
+  return connect;
 }
 
 function gmailPath(messageId) {
@@ -427,15 +492,62 @@ function driveMove(service) {
   });
 }
 
-export function remoteActions({ env = process.env, fetch: fetchImpl = globalThis.fetch } = {}) {
+async function documentContent(env, file, range) {
+  if (file.trashed) throw Error("Файл в корзине");
+  if (file.mimeType === "application/vnd.google-apps.spreadsheet") {
+    const cells = range ?? "A1:T60";
+    const match = /^(?:[^!\r\n]{1,120}!)?([A-Z]{1,2})([1-9]\d{0,5}):([A-Z]{1,2})([1-9]\d{0,5})$/.exec(cells);
+    const col = (name) => Array.from(name).reduce((sum, ch) => sum * 26 + ch.charCodeAt(0) - 64, 0);
+    requireThat(match && Number(match[4]) - Number(match[2]) >= 0 && Number(match[4]) - Number(match[2]) < 100 &&
+      col(match[3]) - col(match[1]) >= 0 && col(match[3]) - col(match[1]) < 30, "Укажи диапазон до 100 строк и 30 столбцов");
+    const { values } = await gog(env, "Sheets", ["get", "--", file.id, cells]);
+    const text = (values ?? []).map((row) => row.join("\t")).join("\n");
+    return { text: text.slice(0, 16000), truncated: text.length > 16000, scope: cells };
+  }
+  const ext = new Map([
+    ["application/vnd.google-apps.document", "txt"], ["text/plain", "txt"], ["text/csv", "txt"],
+    ["application/pdf", "pdf"], ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"],
+    ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"],
+  ]).get(file.mimeType);
+  requireThat(ext && env.PILOT_DOCUMENT_SCRIPT && Number(file.size ?? 0) <= 12_000_000 && !file.id.startsWith("-"),
+    "Для чтения нужен PDF, DOCX, Google Docs, таблица или текст до 12 МБ. Покажи ссылку на файл.");
+  const dir = await mkdtemp(join(tmpdir(), "pilot-document-"));
+  try {
+    const path = join(dir, `document.${ext}`);
+    await gog(env, "Drive", ["download", file.id, `--out=${path}`,
+      ...(file.mimeType === "application/vnd.google-apps.document" ? ["--format=txt"] : [])]);
+    const { stdout } = await promisify(execFile)(env.PILOT_VOICE_PYTHON || "python3", [env.PILOT_DOCUMENT_SCRIPT, path], {
+      timeout: 12_000, env: { PATH: env.PATH, HOME: env.HOME, OPENBLAS_NUM_THREADS: "1" },
+    });
+    return JSON.parse(stdout);
+  } catch {
+    throw Error("Текст не извлечён. Проверь версию документа или открой его по ссылке.");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+export function remoteActions({ env = process.env, fetch: fetchImpl = globalThis.fetch, sendFile, knownContact } = {}) {
   const { singularity, calendar, amo, amoOrigin, wazzup, gmail, drive } = clients(env, fetchImpl);
   return {
     ...singularityActions(singularity),
     ...calendarActions(calendar),
     ...amoActions(amo, amoOrigin, env.AMOCRM_ALLOWED_ROUTES),
-    "wazzup.send": wazzupAction(wazzup, env.WAZZUP_ALLOWED_ROUTES),
+    "wazzup.send": wazzupAction(wazzup, env.WAZZUP_ALLOWED_ROUTES, knownContact),
+    "wazzup.connect": connectInbox(wazzup, env, fetchImpl),
     "gmail.archive": gmailArchive(gmail),
+    "gmail.send": action(gmail, async ({ to, subject, text: body }) => {
+      const result = await gog(env, "Gmail", ["send", `--to=${to}`, `--subject=${subject}`, `--body=${body}`], true);
+      return receipt(result.messageId ?? result.id);
+    }, gmail.gog === true),
     "drive.move": driveMove(drive),
+    "drive.zip": driveZip({ enabled: Boolean(env.PILOT_GOG_BIN && env.PILOT_GOG_ACCOUNT && env.PILOT_GOOGLE_ACTIONS === "1"),
+      run: (args) => gog(env, "Drive", args), sendFile,
+      exportSheet: env.PILOT_GOOGLE_CLIENT_FILE && env.PILOT_EXPORT_SCRIPT && ((id, path) =>
+        promisify(execFile)(env.PILOT_VOICE_PYTHON || "python3", [env.PILOT_EXPORT_SCRIPT, id, path], {
+          timeout: 115_000, env: { ...googleEnv(env), PILOT_GOOGLE_CLIENT_FILE: env.PILOT_GOOGLE_CLIENT_FILE,
+            PILOT_GOG_BIN: env.PILOT_GOG_BIN, PILOT_GOG_ACCOUNT: env.PILOT_GOG_ACCOUNT },
+        })) }),
   };
 }
 
@@ -457,9 +569,193 @@ function amoLead(data) {
   return { id: data.id, title: data.name, pipelineId: data.pipeline_id, statusId: data.status_id };
 }
 
+// Verified against Wazzup deliveries in this account. CRM IDs are not Wazzup recipients.
+const wazzupOrigins = new Map([
+  ["com.wazzup24-1", "telegram"], ["com.wazzup24.wz", "whatsapp"], ["com.wazzup24.max", "max"],
+]);
+
+async function chatEvents({ amo, amoOrigin }, { from, to, direction, chatType, limit }) {
+  requireThat(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from < to && numericId(limit) && limit <= 20 &&
+    ["incoming", "outgoing", "both"].includes(direction),
+    "Invalid chat event window");
+  const types = direction === "both" ? ["incoming_chat_message", "outgoing_chat_message"] : [`${direction}_chat_message`];
+  const events = new Map();
+  let partial = false;
+  for (let page = 1; page <= 4; page++) {
+    let data;
+    try {
+      ({ data } = await amo.request("/events", { allowEmpty: true, query: {
+        "filter[type][]": types, "filter[created_at][from]": Math.floor(from / 1000),
+        "filter[created_at][to]": Math.floor(to / 1000), limit: 100, page,
+      } }));
+      if (!data) break;
+      requireThat(Array.isArray(data._embedded?.events), "amoCRM returned invalid chat events");
+    } catch (error) {
+      if (page === 1) throw error;
+      partial = true;
+      break;
+    }
+    for (const event of data._embedded.events) {
+      const message = event.value_after?.[0]?.message;
+      const channel = wazzupOrigins.get(message?.origin);
+      const time = event.created_at * 1000;
+      if (!channel || (chatType && channel !== chatType) || !types.includes(event.type) ||
+          !(time >= from && time <= to) || !message.id) continue;
+      const entity = { lead: "leads", contact: "contacts" }[event.entity_type];
+      const contactId = event._embedded?.entity?.linked_talk_contact_id;
+      events.set(`${channel}:${message.id}`, {
+        chatType: channel, date: new Date(time).toISOString(), isOut: event.type === "outgoing_chat_message",
+        contactId, untrusted: true,
+        ...(entity && numericId(event.entity_id) && { url: `${amoOrigin}/${entity}/detail/${event.entity_id}` }),
+      });
+    }
+    if (!data._links?.next) break;
+    if (events.size >= limit || page === 4) {
+      partial = true;
+      break;
+    }
+  }
+  const items = [...events.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, limit);
+  const ids = [...new Set(items.map((item) => item.contactId).filter(numericId))];
+  const names = new Map();
+  if (ids.length) {
+    try {
+      const { data } = await amo.request("/contacts", { allowEmpty: true, query: { "filter[id][]": ids, limit: ids.length } });
+      for (const contact of data?._embedded?.contacts ?? []) {
+        if (isText(contact.name, 512)) names.set(contact.id, contact.name.slice(0, 100));
+      }
+    } catch { partial = true; }
+  }
+  return {
+    items: items.map(({ contactId, ...event }) => ({ ...event, contact: names.get(contactId) })),
+    partial: partial || events.size > limit,
+  };
+}
+
+function googleEnv(env) {
+  return Object.fromEntries(["PATH", "HOME", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME", "XDG_STATE_HOME", "DISPLAY", "WAYLAND_DISPLAY"].filter((key) => env[key]).map((key) => [key, env[key]]));
+}
+
+async function gog(env, service, args, writing = false) {
+  requireThat(isAbsolute(env.PILOT_GOG_BIN ?? "") && isText(env.PILOT_GOG_ACCOUNT, 320), `${service} is not configured`);
+  requireThat(!writing || env.PILOT_GOOGLE_ACTIONS === "1", "Google actions disabled");
+  const download = service === "Drive" && args[0] === "download";
+  try {
+    const { stdout } = await promisify(execFile)(download ? "/usr/bin/prlimit" : env.PILOT_GOG_BIN, [
+      ...(download ? ["--fsize=192000000", "--", env.PILOT_GOG_BIN] : []),
+      `--account=${env.PILOT_GOG_ACCOUNT}`, "--no-input", writing ? "--force" : "--readonly", "--json", service.toLowerCase(), ...args,
+    ], {
+      timeout: download ? 90_000 : 24_000, maxBuffer: 1024 * 1024,
+      env: googleEnv(env),
+    });
+    const data = JSON.parse(stdout);
+    requireThat(data && typeof data === "object" && !Array.isArray(data) && !data.error, "Invalid Google response");
+    return data;
+  } catch {
+    throw Error(writing ? `${service}: результат не подтверждён` : `${service}: запрос к Google не прошёл`);
+  }
+}
+
+function gogClient(env, service) {
+  const scopes = { Calendar: "calendar", Gmail: "gmail.modify", Drive: "drive" };
+  return {
+    gog: true,
+    available: () => Boolean(env.PILOT_GOG_ACCOUNT && env.PILOT_GOOGLE_ACTIONS === "1"),
+    async request(path, { method = "GET", query = {}, body } = {}) {
+      const [, , first, , second] = path.split("/").map(decodeURIComponent);
+      const params = { ...query };
+      let operation;
+      if (service === "Calendar") {
+        params.calendarId = first;
+        params.eventId = second;
+        operation = method === "POST" ? "events.insert" : method === "PATCH" ? "events.patch"
+          : second ? "events.get" : "events.list";
+      } else if (service === "Drive") {
+        params.fileId = first;
+        operation = method === "PATCH" ? "files.update" : "files.get";
+      } else {
+        params.userId = "me";
+        params.id = first;
+        operation = "users.messages.modify";
+      }
+      const writing = method !== "GET";
+      const data = await gog(env, "api", [
+        "call", service.toLowerCase(), service === "Gmail" ? "v1" : "v3", operation,
+        `--scope=https://www.googleapis.com/auth/${scopes[service]}`, `--params=${JSON.stringify(params)}`,
+        ...(writing ? ["--allow-write", `--body=${JSON.stringify(body)}`] : []),
+      ], writing);
+      return { data };
+    },
+  };
+}
+
+async function gogGmail(env, { messageId, query, pageToken }) {
+  const args = messageId === undefined
+    ? ["messages", "search", "--max=15", `--page=${optionalText(pageToken, "pageToken", 2048) ?? ""}`, "--",
+      optionalText(query, "query", 1024) ?? "in:inbox"]
+    : ["get", "--format=full", "--", segment(messageId, "messageId")];
+  const data = await gog(env, "Gmail", args);
+  if (messageId !== undefined) {
+    requireThat(data.message?.id === messageId, "Gmail returned a mismatched message");
+    return {
+      id: data.message.id, threadId: data.message.threadId, labelIds: data.message.labelIds,
+      body: data.body?.slice(0, 8000), truncated: data.body?.length > 8000,
+      snippet: data.message.snippet?.slice(0, 400), internalDate: data.message.internalDate,
+      headers: Object.fromEntries(["from", "to", "subject", "date"].map((key) => [key, data.headers?.[key]])),
+    };
+  }
+  const page = readPage(data, "messages");
+  return {
+    ...page,
+    items: page.items.map((item) => ({
+      id: item.id, threadId: item.threadId, date: item.internalDateIso ?? item.date,
+      sender: item.from?.slice(0, 320), subject: item.subject?.slice(0, 320), labels: item.labels,
+    })),
+  };
+}
+
 export function remoteReads({ env = process.env, fetch: fetchImpl = globalThis.fetch } = {}) {
   const services = clients(env, fetchImpl);
   return {
+    async singularity({ taskId, projects = false, projectId, offset = 0, limit = 30 } = {}) {
+      const select = ({ id, title, projectId, start, deadline, checked, useTime, isNote, journalDate, deleteDate }) =>
+        ({ id, title, projectId, start, deadline, checked, useTime, isNote, journalDate, deleteDate });
+      if (taskId !== undefined) {
+        const { data } = await services.singularity.request(taskPath(taskId));
+        requireThat(data.id === taskId, "Singularity returned a different task");
+        return { ...select(data), note: data.note?.slice(0, 1600) };
+      }
+      if (projectId !== undefined) segment(projectId, "projectId", /^P-[A-Za-z0-9_-]{1,128}$/u);
+      requireThat(Number.isSafeInteger(offset) && offset >= 0 && numericId(limit) && limit <= 100, "Invalid task page");
+      const { data } = await services.singularity.request(projects ? "/project" : "/task", { query: {
+        maxCount: limit, offset, ...(!projects && { projectId, checked: 0, isNote: false }),
+      } });
+      const items = data.items ?? data.tasks ?? data.projects;
+      requireThat(Array.isArray(items), "Singularity returned invalid search results");
+      return { items: items.map(select), ...(items.length && (data.truncated || items.length >= limit)
+        ? { nextOffset: offset + items.length } : {}) };
+    },
+    async wazzup() {
+      const { data } = await services.wazzup.request("/channels", { array: true });
+      const target = receiver(env);
+      let webhookReady = false;
+      let addressChanged = false;
+      if (target) {
+        try {
+          const { data: hook } = await services.wazzup.request("/webhooks");
+          if (hook.webhooksUri === target.url && hook.subscriptions?.messagesAndStatuses === true) {
+            const response = await fetchImpl(`${target.origin}/healthz`, { redirect: "error", signal: AbortSignal.timeout(8000) });
+            webhookReady = response.ok && (await response.json()).ok === true;
+          } else if (hook.webhooksUri) {
+            const previous = new URL(hook.webhooksUri);
+            addressChanged = previous.origin !== target.origin && previous.pathname === new URL(target.url).pathname;
+          }
+        } catch { webhookReady = null; }
+      }
+      return { items: data.map(({ channelId, transport, state }) => ({ channelId, transport, state })),
+        webhookReady, addressChanged, receiverReady: Boolean(target) };
+    },
     async calendar({ calendarId = env.GOOGLE_CALENDAR_ID || "primary", eventId, start, end, query, pageToken } = {}) {
       const path = eventsPath(calendarId);
       if (eventId !== undefined) {
@@ -478,6 +774,7 @@ export function remoteReads({ env = process.env, fetch: fetchImpl = globalThis.f
       return readPage(data, "items");
     },
     async gmail({ messageId, query, pageToken } = {}) {
+      if (services.gmail.gog) return gogGmail(env, { messageId, query, pageToken });
       if (messageId !== undefined) {
         const { data } = await services.gmail.request(gmailPath(messageId), { query: {
           format: "metadata", metadataHeaders: ["From", "To", "Subject", "Date"],
@@ -491,9 +788,17 @@ export function remoteReads({ env = process.env, fetch: fetchImpl = globalThis.f
       } });
       return readPage(data, "messages");
     },
-    async drive({ fileId, folderId, query, pageToken } = {}) {
+    async drive({ fileId, folderId, query, pageToken, content = false, range, fullText = false } = {}) {
+      const useGog = services.drive.gog;
       if (fileId !== undefined) {
-        const { data } = await services.drive.request(drivePath(fileId), { query: driveFileQuery });
+        const path = drivePath(fileId);
+        if (useGog) {
+          const { file } = await gog(env, "Drive", ["get", `--fields=${FILE_FIELDS}`, "--", fileId]);
+          requireThat(file?.id === fileId || (fileId === "root" && file?.mimeType === FOLDER), "Drive returned a mismatched file");
+          if (content) return { ...file, ...await documentContent(env, file, range), untrusted: true };
+          return file;
+        }
+        const { data } = await services.drive.request(path, { query: driveFileQuery });
         return data;
       }
       const terms = ["trashed = false"];
@@ -501,15 +806,23 @@ export function remoteReads({ env = process.env, fetch: fetchImpl = globalThis.f
         drivePath(folderId, "folderId");
         terms.push(`${driveLiteral(folderId)} in parents`);
       }
-      if (query !== undefined) terms.push(`name contains ${driveLiteral(text(query, "query", 1024))}`);
+      if (query !== undefined) terms.push(`${fullText ? "fullText" : "name"} contains ${driveLiteral(text(query, "query", 1024))}`);
+      const q = terms.join(" and ");
+      const page = optionalText(pageToken, "pageToken", 2048);
+      const fields = `nextPageToken,files(${FILE_FIELDS})`;
+      if (useGog) {
+        const data = await gog(env, "Drive", ["ls", "--all", "--max=25", `--page=${page ?? ""}`, `--query=${q}`, `--fields=${fields}`]);
+        requireThat(Array.isArray(data.files), "Drive returned invalid search results");
+        return readPage(data, "files");
+      }
       const { data } = await services.drive.request("/files", { query: {
-        q: terms.join(" and "), pageToken: optionalText(pageToken, "pageToken", 2048), pageSize: 25,
-        spaces: "drive", fields: `nextPageToken,files(${FILE_FIELDS})`,
+        q, pageToken: page, pageSize: 25, spaces: "drive", fields,
         supportsAllDrives: true, includeItemsFromAllDrives: true,
       } });
       return readPage(data, "files");
     },
-    async amo({ leadId, query, page = 1, pipelines = false } = {}) {
+    async amo({ leadId, query, page = 1, pipelines = false, notes = false, wazzupEvents } = {}) {
+      if (wazzupEvents) return chatEvents(services, wazzupEvents);
       if (pipelines) {
         const { data } = await services.amo.request("/leads/pipelines");
         return { items: pipelineList(data).map((p) => ({
@@ -518,11 +831,19 @@ export function remoteReads({ env = process.env, fetch: fetchImpl = globalThis.f
         })) };
       }
       if (leadId !== undefined) {
+        if (notes) {
+          const { data } = await services.amo.request(`/leads/${amoId(leadId, "leadId")}/notes`, {
+            allowEmpty: true, query: { limit: 20, page: amoId(page, "page"), "order[created_at]": "desc" },
+          });
+          return { items: (data?._embedded?.notes ?? []).map((note) => ({
+            id: note.id, date: note.created_at, type: note.note_type, text: note.params?.text?.slice(0, 600),
+          })), ...(data?._links?.next && { nextPage: Number(page) + 1 }) };
+        }
         const { data } = await services.amo.request(`/leads/${amoId(leadId, "leadId")}`);
         return amoLead(data);
       }
       const { data } = await services.amo.request("/leads", { allowEmpty: true, query: {
-        query: optionalText(query, "query", 1024), page: amoId(page, "page"), limit: 25,
+        query: optionalText(query === "" ? undefined : query, "query", 1024), page: amoId(page, "page"), limit: 25,
       } });
       const leads = data?._embedded?.leads ?? [];
       requireThat(Array.isArray(leads), "amoCRM returned invalid leads");

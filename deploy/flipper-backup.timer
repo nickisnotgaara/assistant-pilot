@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily backup of the flipper property ledger
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Europe/Moscow
+Persistent=true
+
+[Install]
+WantedBy=timers.target

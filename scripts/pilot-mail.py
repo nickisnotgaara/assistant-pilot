@@ -8,16 +8,23 @@ import os
 import quopri
 import re
 import ssl
+import smtplib
 import sys
 from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 from email import policy
-from email.parser import BytesHeaderParser
+from email.message import EmailMessage
+from email.utils import make_msgid
+from email.parser import BytesHeaderParser, BytesParser
+from html import unescape
+from pathlib import Path
 
 HEADER_FIELDS = "HEADER.FIELDS (FROM SUBJECT DATE CONTENT-TYPE CONTENT-DISPOSITION CONTENT-TRANSFER-ENCODING)"
 MIME_FIELDS = ("Content-Type", "Content-Disposition", "Content-Transfer-Encoding")
 LIST_RESPONSE = re.compile(rb'\(([^)]*)\) (?:NIL|"(?:\\.|[^"\\])*") (.+)', re.IGNORECASE)
 FETCH_UID = re.compile(rb"(?:\(| )UID ([0-9]+)(?=[ )]|$)", re.IGNORECASE)
 MAX_UID = (1 << 32) - 1
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 
 def checked(response):
@@ -86,10 +93,53 @@ def snippet(client, uid, headers):
     return " ".join(text.split())[:240] or None
 
 
-def inbox(client):
+def inbox_request():
+    raw = sys.stdin.buffer.read(1025)
+    if len(raw) > 1024:
+        raise ValueError("inbox input too long")
+    request = json.loads(raw or b"{}")
+    if not isinstance(request, dict) or request.keys() - {"days", "beforeUid", "uid"}:
+        raise ValueError("invalid inbox request")
+    days, before = request.get("days"), request.get("beforeUid")
+    if "days" in request and (type(days) is not int or not 1 <= days <= 31):
+        raise ValueError("invalid inbox window")
+    if "beforeUid" in request and (type(before) is not int or not 2 <= before <= MAX_UID):
+        raise ValueError("invalid inbox cursor")
+    uid = request.get("uid")
+    if "uid" in request and (len(request) != 1 or type(uid) is not int or not 1 <= uid <= MAX_UID):
+        raise ValueError("invalid message ID")
+    return days, before, uid
+
+
+def message(client, uid):
     validity = select_inbox(client, readonly=True)
+    raw = peek(client, uid, "", 256 * 1024)
+    if not raw:
+        raise ValueError("message not found")
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    body = msg.get_body(preferencelist=("plain", "html"))
+    text = body.get_content() if body else ""
+    if body and body.get_content_type() == "text/html":
+        text = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", "", text, flags=re.I | re.S)
+        text = unescape(re.sub(r"<[^>]*>", " ", text))
+    text = " ".join(text.split())
+    return {"uid": uid, "uidValidity": validity, "sender": str(msg.get("From", "")),
+            "subject": str(msg.get("Subject", "")), "date": str(msg.get("Date", "")),
+            "body": text[:8000], "truncated": len(text) > 8000 or len(raw) == 256 * 1024}
+
+
+def inbox(client, days, before):
+    validity = select_inbox(client, readonly=True)
+    criteria = []
+    if days is not None:
+        start = datetime.now(timezone.utc).date() - timedelta(days=days - 1)
+        criteria.extend(("SINCE", f"{start.day:02}-{MONTHS[start.month - 1]}-{start.year}"))
+    if before is not None:
+        criteria.extend(("UID", f"1:{before - 1}"))
+    uids = sorted(search_uids(client, *(criteria or ["ALL"])), reverse=True)
+    page = uids[:15]
     messages = []
-    for uid in sorted(search_uids(client, "ALL"), reverse=True)[:15]:
+    for uid in page:
         raw_headers = peek(client, uid, HEADER_FIELDS, 8192)
         if raw_headers is None:
             continue
@@ -102,14 +152,27 @@ def inbox(client):
             "date": str(headers.get("Date", "")),
             "snippet": snippet(client, uid, headers) if raw_headers.endswith(b"\r\n\r\n") else None,
         })
-    return messages
+    result = {"items": messages, "unreadable": len(page) - len(messages)}
+    if len(uids) > len(page):
+        result["nextBeforeUid"] = page[-1]
+    return result
 
 
-def env(name):
-    value = os.environ[name]
+def checked_setting(value):
     if not value or re.search(r"[\x00-\x1f\x7f]", value):
         raise ValueError("invalid mail configuration")
     return value
+
+
+def env(name):
+    return checked_setting(os.environ[name])
+
+
+def mail_password():
+    if os.environ.get("PILOT_MAIL_PASSWORD"):
+        return env("PILOT_MAIL_PASSWORD")
+    with Path(env("PILOT_MAIL_PASSWORD_FILE")).open(encoding="utf-8") as credential:
+        return checked_setting(credential.read(1024).rstrip("\r\n"))
 
 
 def quote(value):
@@ -184,23 +247,48 @@ def archive(client, folder, uid, validity):
     return {"reference": f"mailru:INBOX:{validity}:{uid}"}
 
 
+def send():
+    data = json.loads(sys.stdin.buffer.read(12000))
+    if set(data) != {"to", "subject", "text"} or not re.fullmatch(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", data["to"]):
+        raise ValueError("invalid recipient")
+    user = env("PILOT_MAIL_USER")
+    letter = EmailMessage()
+    letter["From"], letter["To"] = user, data["to"]
+    letter["Subject"] = checked_setting(data["subject"])
+    letter["Message-ID"] = make_msgid(domain="mail.ru")
+    letter.set_content(data["text"])
+    with smtplib.SMTP_SSL("smtp.mail.ru", 465, context=ssl.create_default_context(), timeout=10) as smtp:
+        smtp.login(user, mail_password())
+        if smtp.send_message(letter, from_addr=user, to_addrs=[data["to"]]):
+            raise ValueError("SMTP refused recipient")
+    return {"reference": str(letter["Message-ID"]).strip("<>")}
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in {"inbox", "archive"}:
-        print("Usage: python3 scripts/pilot-mail.py inbox|archive", file=sys.stderr)
+    if len(sys.argv) != 2 or sys.argv[1] not in {"inbox", "archive", "send"}:
+        print("Usage: python3 scripts/pilot-mail.py inbox|archive|send", file=sys.stderr)
         return 2
     command = sys.argv[1]
     try:
+        if command == "send":
+            print(json.dumps(send()))
+            return 0
         if command == "archive":
             uid, validity = archive_request()
             folder = archive_folder()
+        else:
+            days, before, uid = inbox_request()
         user = env("PILOT_MAIL_USER")
-        password = env("PILOT_MAIL_PASSWORD")
+        password = mail_password()
         client = imaplib.IMAP4_SSL(
             "imap.mail.ru", 993, ssl_context=ssl.create_default_context(), timeout=10,
         )
         try:
             checked(client.login(quote(user), password))
-            result = inbox(client) if command == "inbox" else archive(client, folder, uid, validity)
+            if command == "archive":
+                result = archive(client, folder, uid, validity)
+            else:
+                result = message(client, uid) if uid else inbox(client, days, before)
         finally:
             # CLOSE can expunge messages; LOGOUT does not.
             with suppress(imaplib.IMAP4.error, OSError):

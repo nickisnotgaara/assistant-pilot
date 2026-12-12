@@ -1,0 +1,15 @@
+[Unit]
+Description=Flipper Wazzup ingress tunnel
+After=flipper-inbox.service network-online.target
+Wants=flipper-inbox.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/projects/assistant-pilot
+ExecStart=/usr/bin/bash scripts/inbox-tunnel.sh
+Restart=always
+RestartSec=20
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -60,6 +60,7 @@ class Api(http.server.BaseHTTPRequestHandler):
     user_texts = []
     plans = []
     payloads = []
+    summaries = 0
 
     def log_message(self, *_):
         pass
@@ -118,13 +119,22 @@ class Api(http.server.BaseHTTPRequestHandler):
         messages = payload["messages"]
         texts = [(i, message_text(m)) for i, m in enumerate(messages) if m["role"] == "user"]
         (name, arguments), start, chosen = plan(texts)
+        tools = {tool["function"]["name"] for tool in payload.get("tools", [])}
+        summary = not tools and any(re.search(r"summary|summariz|compaction|context checkpoint", message_text(m), re.I)
+                                    for m in messages if m["role"] in {"developer", "system"})
         with self.changed:
-            self.plans.append((chosen, name))
-            self.payloads.append(payload)
-            self.tool_sets.append({tool["function"]["name"] for tool in payload.get("tools", [])})
-            self.tool_replies.extend(json.dumps(m["content"], ensure_ascii=False) for m in messages if m["role"] == "tool")
-            self.user_texts.extend(text for _, text in texts)
-        if any(m["role"] == "tool" for m in messages[start:]):
+            if summary:
+                Api.summaries += 1
+            else:
+                assert tools == {"pilot_read", "pilot_propose"}, (tools, chosen, message_text(messages[0])[:200])
+                self.plans.append((chosen, name))
+                self.payloads.append(payload)
+                self.tool_sets.append(tools)
+                self.tool_replies.extend(json.dumps(m["content"], ensure_ascii=False) for m in messages if m["role"] == "tool")
+                self.user_texts.extend(text for _, text in texts)
+        if summary:
+            delta, stop = {"content": "The owner has been reviewing the property portfolio."}, "stop"
+        elif any(m["role"] == "tool" for m in messages[start:]):
             delta, stop = {"content": "Done."}, "stop"
         else:
             if name is None:
@@ -164,7 +174,8 @@ class Api(http.server.BaseHTTPRequestHandler):
         if isinstance(markup, str):
             markup = json.loads(markup)
         code = next(button["callback_data"] for row in markup["inline_keyboard"] for button in row
-                    if button.get("callback_data", "").startswith(f"pflip:{choice}:"))
+                    if button.get("callback_data") == f"pflip:{choice}" or
+                    button.get("callback_data", "").startswith(f"pflip:{choice}:"))
         cls.deliver(callback_query={"id": id, "from": sender, "chat_instance": "mock", "data": code, "message": message})
 
     @classmethod
@@ -195,9 +206,11 @@ def test_gateway(state, server):
         "import json, pathlib, sys\n"
         "with pathlib.Path(__file__).with_suffix('.log').open('a') as log:\n"
         "    log.write(json.dumps([sys.argv[1], sys.stdin.read()]) + '\\n')\n"
-        "print(json.dumps({'reference': 'mailru:INBOX:42:17'} if sys.argv[1] == 'archive' else []))\n"
+        "print(json.dumps({'reference': 'mailru:INBOX:42:17'} if sys.argv[1] == 'archive' else "
+        "{'uid': 17, 'uidValidity': 42, 'subject': 'Invoice'}))\n"
     )
     shutil.copytree(ROOT / "voice-pilot/workspace", workspace)
+    shutil.copyfile(workspace / "APPROVAL-AGENTS.md", workspace / "AGENTS.md")
     with socket.socket() as port:
         port.bind(("127.0.0.1", 0))
         gateway_port = port.getsockname()[1]
@@ -225,6 +238,8 @@ def test_gateway(state, server):
         try:
             Api.text(11, "Propose a reminder for the invoice")
             card = Api.wait(lambda m: bool(m.get("reply_markup")))
+            system = "\n".join(message_text(m) for m in Api.payloads[0]["messages"] if m["role"] in {"system", "developer"})
+            assert "Личный помощник по недвижимости" in system and "В тестовом боте запись отключена" not in system
             assert "Request the invoice" in card["text"] and "2033-04-07T10:00:00+03:00" in card["text"]
             with sqlite3.connect(db) as conn:
                 count = lambda: conn.execute("SELECT count(*) FROM pilot_local_events").fetchone()[0]
@@ -254,10 +269,46 @@ def test_gateway(state, server):
             Api.click(card, "approve", "mail-approve")
             Api.wait(lambda m: "Выполнено" in m["text"], begin)
             calls = [json.loads(line) for line in mail_script.with_suffix(".log").read_text().splitlines()]
-            assert calls == [["archive", '{"uid":17,"uidValidity":42}']], calls
+            assert calls == [["inbox", '{"uid":17}'], ["archive", '{"uid":17,"uidValidity":42}']], calls
+
+            for number, text in enumerate(("Меню", "/start", "/menu"), 15):
+                begin = len(Api.messages)
+                if text.startswith("/"):
+                    Api.deliver(message={"message_id": number, "from": USER, "chat": CHAT, "date": int(time.time()),
+                                         "text": text, "entities": [{"type": "bot_command", "offset": 0, "length": len(text)}]})
+                else:
+                    Api.text(number, text)
+                menu = Api.wait(lambda m: "Что проверим" in m.get("text", ""), begin)
+                assert all(n != number for n, _ in Api.plans), f"{text} must not require a model turn"
+            Api.click(menu, "menu:objects", "read-objects")
+            objects = Api.wait(lambda m: "Какой объект открыть" in m.get("text", ""), begin)
+            Api.click(objects, "objects", "open-object")
+            Api.wait(lambda m: "Ленина" in m.get("text", "") and "Оплачено" in m["text"], begin)
+            Api.click(menu, "list:mine", "open-questions")
+            Api.wait(lambda m: "Вопросы к тебе: 0" in m.get("text", ""), begin)
+            Api.click(menu, "report:evening", "evening-digest")
+            report = Api.wait(lambda m: "Вечер · МСК" in m.get("text", ""), begin)
+            assert "Открытых вопросов: 0" in report["text"] and "Пробелы" in report["text"]
+            begin = len(Api.messages)
+            Api.click(menu, "report:settings", "schedule-settings")
+            settings = Api.wait(lambda m: "Рассылка выключена" in m.get("text", ""), begin)
+            Api.click(settings, "report:enable", "prepare-schedule")
+            schedule = Api.wait(lambda m: "08:30 и 19:00" in m.get("text", ""), begin)
+            begin = len(Api.messages)
+            Api.click(menu, "menu:pending", "retrieve-pending")
+            restored = Api.wait(lambda m: "08:30 и 19:00" in m.get("text", ""), begin)
+            assert restored["reply_markup"] == schedule["reply_markup"]
+            Api.click(restored, "approve", "approve-schedule")
+            Api.wait(lambda m: "Выполнено. Сводки: 08:30 и 19:00 МСК" in m.get("text", ""), begin)
+            Api.click(menu, "report:settings", "read-schedule")
+            enabled = Api.wait(lambda m: m.get("text", "").startswith("Сводки: 08:30 и 19:00 МСК"), begin)
+            Api.click(enabled, "report:pause", "prepare-pause")
+            pause = Api.wait(lambda m: "pflip:approve:" in str(m.get("reply_markup")) and m != restored, begin)
+            Api.click(pause, "approve", "approve-pause")
+            Api.wait(lambda m: "Выполнено. Рассылка выключена" in m.get("text", ""), begin)
 
             for number, (name, (said, read)) in enumerate({
-                "voice-ru": (None, "Электрик закончил разводку"),
+                "voice-ru": ("ремонт квартир", "Электрик закончил разводку"),
                 "voice-en": ("apartment renovation", "lenina-12"),
             }.items()):
                 begin = len(Api.messages)
@@ -265,17 +316,34 @@ def test_gateway(state, server):
                 Api.voice(20 + number, name)
                 echo = Api.wait(lambda m: "Распознано" in m["text"], begin, timeout=60)
                 transcript = echo["text"].split("Transcript:", 1)[-1].strip()
-                if said:
-                    assert said in transcript, transcript
-                else:
-                    # Synthetic Russian speech is unstable on the small/medium model; check the pipeline, not the words.
-                    assert 20 <= len(transcript) <= 300, transcript
+                assert said in transcript.lower(), transcript
                 Api.wait_replies(replies + 1)
                 with Api.changed:
                     request = json.dumps(Api.payloads[-2:], ensure_ascii=False)
                 assert transcript[:60] in request, (transcript, request[-600:])
                 assert any(read in reply for reply in Api.tool_replies[replies:])
 
+            if "--soak" in sys.argv:
+                checks = [
+                    ("Что по Ленина?", {"view": "object", "details": {"objectId": "lenina-12"}}, "Электрик"),
+                    ("Покажи объекты", OBJECTS, "lenina-12"),
+                    ("Что с бюджетом?", {"view": "portfolio"}, "committedKopecks"),
+                    ("Какие действия доступны?", {"view": "capabilities"}, "drive.zip"),
+                    ("What's the status?", {"view": "digest"}, "unanswered"),
+                    ("Рассчитай прибыль", {"view": "scenario", "details": {
+                        "purchase": 8000000, "sale": 10100000, "renovation": 1000000, "other": 300000,
+                        "dailyCost": 1000, "days": 60, "targetProfit": 500000}}, "740000"),
+                ]
+                for number in range(101, 195):
+                    question, details, expected = checks[number % len(checks)]
+                    PLANS[number] = ("pilot_read", details)
+                    begin = len(Api.messages)
+                    Api.text(number, f"{question} ({number})")
+                    Api.wait(lambda m: m.get("text") == "Done.", begin, timeout=40)
+                    assert Api.plans[-1][0] == number and expected in Api.tool_replies[-1], number
+                    Api.payloads.clear()
+                    Api.tool_replies.clear()
+                print(f"100 Telegram inputs completed in one gateway session; context summaries: {Api.summaries}.")
             assert Api.tool_sets and all(tools == {"pilot_read", "pilot_propose"} for tools in Api.tool_sets)
             print("Telegram delivered cards; foreign click and skip wrote nothing; one owner click wrote one reminder "
                   "and moved one Mail.ru message; Russian and English voice notes reached the model as text.")

@@ -1,0 +1,17 @@
+[Unit]
+Description=Flipper Telegram assistant
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/projects/assistant-pilot
+ExecStart=/usr/bin/bash scripts/start-approval-pilot.sh
+Restart=always
+RestartSec=10
+TimeoutStopSec=45
+UMask=0077
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

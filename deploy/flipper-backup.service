@@ -1,0 +1,8 @@
+[Unit]
+Description=Snapshot the flipper property ledger
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/assistant-pilot
+ExecStart=/usr/bin/python3 scripts/backup-pilot.py
+UMask=0077

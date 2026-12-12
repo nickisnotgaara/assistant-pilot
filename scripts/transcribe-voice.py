@@ -72,7 +72,12 @@ def transcribe(pcm: bytes) -> str:
 
     model = WhisperModel(str(model_dir()), device="cpu", compute_type="int8", local_files_only=True)
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-    segments, _ = model.transcribe(audio, language=None, task="transcribe", vad_filter=True)
+    segments, info = model.transcribe(audio, task="transcribe", vad_filter=True)
+    # Short Russian notes can be misclassified as another Slavic language.
+    if info.language not in ("ru", "en") and info.language_probability < 0.5 and info.all_language_probs:
+        scores = dict(info.all_language_probs)
+        language = "ru" if scores.get("ru", 0) > scores.get("en", 0) else "en"
+        segments, _ = model.transcribe(audio, language=language, task="transcribe", vad_filter=True)
     return " ".join(segment.text.strip() for segment in segments).strip()
 
 

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { remoteActions, remoteReads } from "../voice-pilot/approval-plugin/remote.mjs";
+import { driveZip } from "../voice-pilot/approval-plugin/zip.mjs";
+import { overview } from "../voice-pilot/approval-plugin/overview.mjs";
 
 const channelId = "3d1bac14-e89b-4a64-b4a2-c32b666af83d";
 const route = { channelId, chatType: "telegram", chatId: "150034" };
@@ -21,6 +27,299 @@ const end = "2026-12-17T11:35:00+05:00";
 const oldStart = "2026-12-17T04:00:00Z";
 const move = { calendarId: "staff@example.test", eventId: "existing_1", title: "Meet", start, end, expectedStart: oldStart };
 const stale = { code: "STALE" };
+
+test("Gmail reads the configured gog account without enabling Gmail writes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pilot-gog-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "gog");
+  writeFileSync(bin, `#!/bin/sh
+test "$*" = "--account=owner@example.test --no-input --readonly --json gmail messages search --max=15 --page= -- in:inbox newer_than:7d" || exit 1
+echo '{"messages":[{"id":"msg1","from":"sender@example.test","subject":"Invoice"}],"nextPageToken":"next"}'
+`, { mode: 0o700 });
+  const env = { PILOT_GOG_BIN: bin, PILOT_GOG_ACCOUNT: "owner@example.test" };
+  const reads = remoteReads({ env });
+  const result = await reads.gmail({ query: "in:inbox newer_than:7d" });
+  assert.equal(result.items[0].subject, "Invoice");
+  assert.equal(result.nextPageToken, "next");
+  assert.equal(remoteActions({ env })["gmail.archive"].available(), false);
+});
+
+test("Drive lists and opens files through gog without enabling file moves", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pilot-gog-drive-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "gog");
+  const file = { id: "file1", name: "Смета", webViewLink: "https://drive.google.com/open?id=file1" };
+  writeFileSync(bin, `#!/bin/sh
+case "$*" in
+  "--account=owner@example.test --no-input --readonly --json drive ls --all --max=25 --page= --query=trashed = false and 'folder1' in parents and name contains 'Смета' --fields="*)
+    echo '${JSON.stringify({ files: [file], nextPageToken: "next" })}';;
+  "--account=owner@example.test --no-input --readonly --json drive get --fields="*" -- file1")
+    echo '${JSON.stringify({ file })}';;
+  *) exit 1;;
+esac
+`, { mode: 0o700 });
+  const env = { PILOT_GOG_BIN: bin, PILOT_GOG_ACCOUNT: "owner@example.test" };
+  const reads = remoteReads({ env });
+  assert.deepEqual(await reads.drive({ folderId: "folder1", query: "Смета" }), { items: [file], nextPageToken: "next" });
+  assert.deepEqual(await reads.drive({ fileId: "file1" }), file);
+  assert.equal(remoteActions({ env })["drive.move"].available(), false);
+});
+
+test("Google Calendar, Gmail archive, Drive move, and Drive ZIP work through gog", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pilot-gog-actions-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "gog");
+  const event = {
+    id: "ev1", summary: "Meet", start: { dateTime: start }, end: { dateTime: end },
+    status: "confirmed", etag: '"e1"', htmlLink: "https://calendar.google.com/event?eid=ev1",
+  };
+  const currentEvent = {
+    ...event, id: "existing_1", start: { dateTime: oldStart }, end: { dateTime: "2026-12-17T04:30:00Z" },
+  };
+  const destFolder = { id: "after", name: "ИИ", mimeType: "application/vnd.google-apps.folder", trashed: false, webViewLink: "https://drive.google.com/drive/folders/after" };
+  const beforeFile = { id: "file1", name: "Estimate.pdf", mimeType: "application/pdf", parents: ["before"], trashed: false };
+  const movedFile = { ...beforeFile, parents: ["after"], webViewLink: "https://drive.google.com/open?id=file1" };
+  writeFileSync(bin, `#!/bin/sh
+case "$*" in
+  *"--readonly --json api call calendar v3 events.list "*)
+    echo '${JSON.stringify({ items: [event] })}';;
+  *"--readonly --json api call calendar v3 events.get "*)
+    echo '${JSON.stringify(currentEvent)}';;
+  *"api call calendar v3 events.insert "*"--allow-write --body="*)
+    for arg in "$@"; do case "$arg" in --body=*) echo "\${arg#--body=}";; esac; done;;
+  *"api call calendar v3 events.patch "*"--allow-write --body="*)
+    echo '${JSON.stringify({ ...event, id: "existing_1" })}';;
+  *"api call gmail v1 users.messages.modify "*'--allow-write --body={"removeLabelIds":["INBOX"]}')
+    echo '{"id":"msg1","labelIds":["IMPORTANT"]}';;
+  *"api call drive v3 files.get "*'"fileId":"after"'*)
+    echo '${JSON.stringify(destFolder)}';;
+  *"api call drive v3 files.get "*'"fileId":"file1"'*)
+    echo '${JSON.stringify(beforeFile)}';;
+  *"api call drive v3 files.update "*'"addParents":"after","removeParents":"before"'*)
+    echo '${JSON.stringify(movedFile)}';;
+  *"drive get --fields="*" -- after")
+    echo '${JSON.stringify({ file: destFolder })}';;
+  *"drive inventory --parent=after --max=200")
+    echo '{"items":[{"id":"file1","name":"Estimate.pdf","parentId":"after","mimeType":"application/pdf","size":9}],"truncated":false}';;
+  *"drive download file1 "*)
+    out=""
+    for arg in "$@"; do
+      case "$arg" in --out=*) out="\${arg#--out=}";; esac
+    done
+    mkdir -p "$(dirname "$out")"
+    printf 'hello zip' > "$out"
+    echo "{\\"path\\":\\"$out\\",\\"size\\":9}";;
+  *)
+    echo "unexpected gog call: $*" >&2
+    exit 1;;
+esac
+`, { mode: 0o700 });
+  const gogEnv = { PILOT_GOG_BIN: bin, PILOT_GOG_ACCOUNT: "owner@example.test", PILOT_GOOGLE_ACTIONS: "1", PATH: process.env.PATH };
+  const sent = [];
+  const actions = remoteActions({
+    env: gogEnv,
+    sendFile: async (zipPath, caption) => {
+      assert.equal(existsSync(zipPath), true);
+      assert.ok(statSync(zipPath).size > 0);
+      sent.push({ name: basename(zipPath), caption });
+      return "111";
+    },
+  });
+  const reads = remoteReads({ env: gogEnv });
+  assert.equal((await reads.calendar({ calendarId: "staff@example.test", start, end })).items[0].id, "ev1");
+  assert.match((await actions["calendar.create"].execute({ calendarId: "staff@example.test", title: "Meet", start, end }, "app-1")).reference, /^[0-9a-f]{64}$/);
+  assert.equal((await actions["calendar.update"].execute(move, "app-2")).reference, "existing_1");
+  assert.equal((await actions["gmail.archive"].execute({ messageId: "msg1" }, "app-3")).reference, "msg1");
+  assert.equal((await actions["drive.move"].execute({ fileId: "file1", fromFolderId: "before", toFolderId: "after" }, "app-4")).reference, "file1");
+  const folder = { folderId: "after", title: "ИИ" };
+  const { snapshot } = await actions["drive.zip"].prepare(folder);
+  const zipped = await actions["drive.zip"].execute({ ...folder, snapshot }, "app-5");
+  assert.equal(zipped.reference, "111");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].name, "ИИ.zip");
+  assert.match(sent[0].caption, /1 файл/i);
+});
+
+test("Singularity reads and writes work through MCP OAuth store", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pilot-singularity-mcp-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "oauth.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE mcp_oauth_stores (store_key TEXT PRIMARY KEY, store_json TEXT NOT NULL, updated_at TEXT)");
+  db.prepare("INSERT INTO mcp_oauth_stores VALUES (?, ?, ?)").run(
+    "singularity-test",
+    JSON.stringify({ tokens: { access_token: "mcp-access-1", refresh_token: "mcp-refresh-1" }, clientInformation: { client_id: "c1" } }),
+    "2026-12-11T00:00:00Z",
+  );
+  db.close();
+  const due = "2026-12-17T11:05:00+03:00";
+  const activeTask = { id: "T-1", projectId: "P-1", title: "Task 1", start: oldStart, useTime: true, checked: 0 };
+  const mcpCalls = [];
+  const fetch = async (url, init) => {
+    assert.equal(url, "https://mcp.singularity-app.com/mcp");
+    assert.equal(new Headers(init.headers).get("Authorization"), "Bearer mcp-access-1");
+    const rpc = JSON.parse(init.body);
+    mcpCalls.push(rpc);
+    if (rpc.method === "initialize") {
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }, { headers: { "Mcp-Session-Id": "s1" } });
+    }
+    if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const { name, arguments: args } = rpc.params;
+    let structuredContent;
+    if (name === "task_list") structuredContent = { items: [activeTask] };
+    else if (name === "project_list") structuredContent = { items: [{ id: "P-1", title: "Proj" }] };
+    else if (name === "task_get") structuredContent = activeTask;
+    else if (name === "task_create") structuredContent = { id: "T-new", ...args };
+    else if (name === "task_update") structuredContent = { ...activeTask, ...args };
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { isError: false, structuredContent } });
+  };
+  const mcpEnv = { PILOT_SINGULARITY_OAUTH_DB: dbPath };
+  const reads = remoteReads({ env: mcpEnv, fetch });
+  const actions = remoteActions({ env: mcpEnv, fetch });
+  assert.equal((await reads.singularity({ projectId: "P-1" })).items[0].id, "T-1");
+  assert.equal((await reads.singularity({ projects: true })).items[0].id, "P-1");
+  assert.equal((await actions["singularity.create"].execute({ projectId: "P-1", title: "Task 1", due }, "app-s1")).reference, "T-new");
+  assert.equal((await actions["singularity.update"].execute({ taskId: "T-1", title: "Task 1", expectedDue: oldStart, due }, "app-s2")).reference, "T-1");
+  assert.equal((await actions["singularity.complete"].execute({ taskId: "T-1", title: "Task 1" }, "app-s3")).reference, "T-1");
+});
+
+test("parallel Singularity reads rotate expired OAuth once and accept SSE replies", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pilot-rotate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "auth.sqlite");
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TABLE mcp_oauth_stores(store_key TEXT,store_json TEXT,updated_at INTEGER)");
+  db.prepare("INSERT INTO mcp_oauth_stores VALUES ('singularity-fixture',?,1)").run(JSON.stringify({
+    tokens: { access_token: "expired", refresh_token: "previous" }, clientInformation: { client_id: "client" },
+  }));
+  let renewals = 0;
+  const fetch = async (url, { headers, body }) => {
+    if (url === "https://me.singularity-app.com/oauth/token") {
+      assert.equal(body.get("refresh_token"), "previous");
+      renewals++;
+      return Response.json({ access_token: "fresh", refresh_token: "rotated" });
+    }
+    if (headers.Authorization === "Bearer expired") return new Response(null, { status: 401 });
+    assert.equal(headers.Authorization, "Bearer fresh");
+    const { method, id } = JSON.parse(body);
+    if (method === "notifications/initialized") return new Response(null, { status: 202 });
+    const result = method === "initialize" ? { protocolVersion: "2025-03-26" } :
+      { structuredContent: { items: [{ id: "T-1", title: "Call" }] } };
+    return new Response(`event: message\ndata: ${JSON.stringify({ id, result })}\n\n`,
+      { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const read = remoteReads({ fetch, env: { PILOT_SINGULARITY_OAUTH_DB: path } }).singularity;
+  const results = await Promise.all([read(), read()]);
+  assert.equal(renewals, 1);
+  assert.ok(results.every((page) => page.items[0].title === "Call"));
+  assert.equal(JSON.parse(db.prepare("SELECT store_json FROM mcp_oauth_stores").get().store_json).tokens.refresh_token, "rotated");
+  db.close();
+});
+
+test("Drive rejects incomplete inventories, unsafe paths and changed contents before any download", async () => {
+  const item = { id: "f", parentId: "root", name: "note.txt", size: 4, mimeType: "text/plain" };
+  let list = { items: [item], truncated: false };
+  const zip = driveZip({
+    enabled: true, sendFile: () => assert.fail("incomplete ZIP"),
+    run: async ([op]) => {
+      if (op === "get") return { file: { id: "root", name: "Docs", mimeType: "application/vnd.google-apps.folder", trashed: false } };
+      assert.equal(op, "inventory");
+      return list;
+    },
+  });
+  const data = { title: "Docs", folderId: "root" };
+  const { snapshot } = await zip.prepare(data);
+  list = { ...list, truncated: true };
+  await assert.rejects(zip.prepare(data), /подпапку/);
+  for (const changes of [{ size: 200_000_000 }, { name: "../escape" }, { mimeType: "application/vnd.google-apps.shortcut" }]) {
+    list = { items: [{ ...item, ...changes }], truncated: false };
+    await assert.rejects(zip.prepare(data));
+  }
+  list = { items: [{ ...item, modifiedTime: "newer" }], truncated: false };
+  await assert.rejects(zip.execute({ ...data, snapshot }), stale);
+});
+
+test("digest preserves good sources and marks unavailable and incomplete pages", async () => {
+  const local = { digest: () => ({ overdue: [], unanswered: [] }) };
+  const remote = {
+    gmail: async () => { throw Error("offline"); },
+    mailru: async () => ({ items: [{ subject: "Invoice" }], nextBeforeUid: 10 }),
+    calendar: async () => ({ items: [] }), wazzup: async () => ({ webhookReady: false, items: [] }),
+    singularity: async ({ offset }) => offset ? { items: [{ title: "Call", checked: 0, deadline: "2026-01-10" }] }
+      : { items: [], nextOffset: 100 },
+  };
+  const digest = await overview(local, remote, undefined, () => Date.parse("2026-02-01")).reads.digest();
+  assert.deepEqual(digest.unavailable, ["gmail"]);
+  assert.deepEqual(digest.partial, ["mailru"]);
+  assert.equal(digest.sources.mailru.items[0].subject, "Invoice");
+  assert.equal(digest.sources.singularity.items[0].title, "Call");
+});
+
+test("a healthy but rotated tunnel is not treated as delivery or silently reconnected", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pilot-tunnel-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = "a".repeat(64);
+  const origin = "https://new.trycloudflare.com";
+  writeFileSync(join(dir, "origin"), origin);
+  writeFileSync(join(dir, "receiver.json"), JSON.stringify({ wazzup: { webhook_secret: key } }));
+  const hook = (host) => ({ webhooksUri: `${host}/hooks/wazzup/${key}`, subscriptions: { messagesAndStatuses: true } });
+  const { calls, fetch } = mock([], hook("https://old.trycloudflare.com"), [], hook(origin), { ok: true });
+  const reads = remoteReads({ env: { ...env, PILOT_WAZZUP_DIR: dir }, fetch });
+  const previous = await reads.wazzup();
+  assert.equal(previous.addressChanged, true);
+  assert.equal(previous.webhookReady, false);
+  assert.ok(!JSON.stringify(previous).includes(key));
+  const current = await reads.wazzup();
+  assert.equal(current.addressChanged, false);
+  assert.equal(current.webhookReady, true);
+  assert.ok(calls.every(({ method = "GET" }) => method === "GET"));
+  assert.equal(calls.at(-1).url.href, `${origin}/healthz`);
+  assert.equal(calls.at(-1).headers.has("Authorization"), false);
+  const fixed = "https://inbox.example.com";
+  const hosted = mock([], hook(fixed), { ok: true });
+  const pinned = remoteReads({ env: { ...env, PILOT_WAZZUP_DIR: dir, PILOT_WAZZUP_ORIGIN: fixed }, fetch: hosted.fetch });
+  assert.equal((await pinned.wazzup()).webhookReady, true);
+  assert.equal(hosted.calls.at(-1).url.href, `${fixed}/healthz`);
+});
+
+test("an empty journal still finds recent Telegram activity in amoCRM, without inventing text or a send route", async () => {
+  const now = Date.parse("2026-12-12T15:00:00Z");
+  const latest = "2026-12-12T12:54:39Z";
+  const event = (id, origin, date = latest, type = "incoming_chat_message") => ({
+    id, type, entity_id: 81, entity_type: "lead", created_at: Date.parse(date) / 1000,
+    value_after: [{ message: { id, origin, talk_id: 123 } }],
+    _embedded: { entity: { linked_talk_contact_id: 52 } },
+  });
+  const { calls, fetch } = mock(
+    { _embedded: { events: [event("other", "com.wazzup24.wz"), event("max", "com.wazzup24.max"),
+      event("old", "com.wazzup24-1", "2026-11-27T16:00:00Z")] }, _links: { next: { href: "https://invalid.test" } } },
+    { _embedded: { events: [event("a", "com.wazzup24-1"), event("a", "com.wazzup24-1"),
+      event("b", "com.wazzup24-1", latest, "outgoing_chat_message"), event("foreign", "other")] } },
+    { _embedded: { contacts: [{ id: 52, name: "Сергей" }] } },
+  );
+  const remote = remoteReads({ env, fetch });
+  remote.wazzup = async () => { throw Error("offline"); };
+  const { reads } = overview({ inbox: () => [] }, remote, undefined, () => now);
+  const result = await reads.inbox({ chatType: "telegram", days: 7 });
+  assert.deepEqual(result.unavailable, ["wazzup"]);
+  assert.equal(result.historyComplete, false);
+  assert.deepEqual(result.items, []);
+  assert.equal(result.crmEvents.length, 1);
+  const [row] = result.crmEvents;
+  assert.equal(row.contact, "Сергей");
+  assert.equal(row.chatType, "telegram");
+  assert.equal(row.isOut, false);
+  assert.equal(Date.parse(row.date), Date.parse(latest));
+  assert.equal(row.url, "https://pilot-test.amocrm.ru/leads/detail/81");
+  assert.equal(row.untrusted, true);
+  assert.ok(!row.text && !row.chatId && !row.channelId);
+  assert.equal(calls[0].url.searchParams.get("filter[created_at][from]"), String(now / 1000 - 604800));
+  assert.equal(calls[1].url.searchParams.get("page"), "2");
+  assert.ok(calls.every(({ method, url }) => method === "GET" && url.hostname === "pilot-test.amocrm.ru"));
+  const single = await reads.inbox({ chatType: "telegram", chatId: "52" });
+  assert.equal(single.crmEvents.length, 0);
+  assert.equal(calls.length, 3);
+});
 
 function mock(...answers) {
   const calls = [];
@@ -76,7 +375,7 @@ test("Singularity create schedules the exact instant and records the approval as
 
 test("Singularity update checks the task again and writes only the approved change", async () => {
   const data = { taskId: "T-task", title: "Call", expectedDue: oldStart, due: start };
-  const current = { id: data.taskId, checked: 0, start: "2026-12-17T09:00:00+05:00" };
+  const current = { id: data.taskId, title: data.title, checked: 0, start: "2026-12-17T09:00:00+05:00" };
   const { calls, actions } = mock(current, { id: current.id, title: data.title, start, useTime: true });
   assert.deepEqual(await actions["singularity.update"].execute(data), { reference: "T-task" });
   assert.deepEqual(calls.map((call) => [call.method, call.url.pathname, call.body]), [

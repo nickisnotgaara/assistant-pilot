@@ -91,6 +91,7 @@ def to_record(m: dict, via: str) -> dict:
         "chat_id": chat_id,
         "chat": contact.get("name") or chat_id,
         "sender": contact.get("name") or contact.get("username") or chat_id,
+        "contact_phone": contact.get("phone"),
         "date": m.get("dateTime") or datetime.now(timezone.utc).isoformat(),
         "received_at": datetime.now(timezone.utc).isoformat(),
         "type": m.get("type") or "text",
@@ -237,7 +238,7 @@ def handle_payload(c: dict, payload: dict, via: str = "webhook", enqueue: bool =
             if not channel_allowed(c, m.get("channelId")) or not chat_allowed(c, m.get("chatId")):
                 continue
             mid = m.get("messageId")
-            if mid in seen:
+            if not isinstance(mid, str) or not mid or mid in seen:
                 continue
             rec = to_record(m, via)
             if not rec["text"] and not rec["content_uri"]:
@@ -273,15 +274,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.startswith("/healthz"):
-            return self._reply(200, {
-                "ok": True,
-                "uptime_s": int(time.time() - STATS["started"]),
-                "accepted": STATS["accepted"],
-                "tests": STATS["tests"],
-                "last_event": STATS["last_event"],
-                "pending": len(load_pending(CFG)),
-            })
+        if self.path == "/healthz":
+            return self._reply(200, {"ok": True})
         self._reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -296,6 +290,9 @@ class Handler(BaseHTTPRequestHandler):
         STATS["last_origin"] = via
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if not 0 < n <= 4 * 1024 * 1024:
+                return self._reply(413, {"error": "invalid payload size"})
+            self.connection.settimeout(10)
             payload = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         except (ValueError, json.JSONDecodeError) as e:
             return self._reply(400, {"error": f"bad json: {e}"})

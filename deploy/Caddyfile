@@ -1,0 +1,9 @@
+{$PILOT_WAZZUP_HOST} {
+	@inbox path /healthz /hooks/wazzup/*
+	handle @inbox {
+		reverse_proxy 127.0.0.1:8788
+	}
+	handle {
+		respond 404
+	}
+}

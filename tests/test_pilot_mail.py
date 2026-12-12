@@ -7,6 +7,7 @@ import os
 import runpy
 import ssl
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -74,6 +75,41 @@ class PilotMailTest(unittest.TestCase):
         for command in self.client.uid.call_args_list:
             self.assertIn(command.args[0], {"SEARCH", "FETCH"})
 
+    def test_week_of_mail_uses_existing_password_file_without_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            password = Path(directory) / "mailru.pass"
+            password.write_text("existing app password\n")
+            code, output, errors, _ = self.run_cli("inbox", b'{"days":7}', {
+                "PILOT_MAIL_USER": ENV["PILOT_MAIL_USER"],
+                "PILOT_MAIL_PASSWORD_FILE": str(password),
+            })
+        self.assertEqual((code, errors), (0, ""))
+        self.client.login.assert_called_once_with('"pilot@mail.ru"', "existing app password")
+        self.assertEqual(self.client.uid.call_args_list[0].args[:3], ("SEARCH", None, "SINCE"))
+        self.assertEqual(json.loads(output)["items"][0]["uid"], 17)
+        self.assert_no_mutation()
+
+    def test_specific_message_is_read_without_marking_seen(self):
+        raw = b"Subject: Invoice\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nConfirmed 15:00"
+        self.client.uid.side_effect = [("OK", [(b"1 (UID 17 BODY[]<0> {75}", raw), b")"])]
+        code, output, errors, _ = self.run_cli("inbox", b'{"uid":17}')
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(json.loads(output)["body"], "Confirmed 15:00")
+        self.client.uid.assert_called_once_with("FETCH", "17", "(UID BODY.PEEK[]<0.262144>)")
+        self.assert_no_mutation()
+
+    def test_send_addresses_only_the_approved_recipient(self):
+        with patch("smtplib.SMTP_SSL") as smtp:
+            client = smtp.return_value.__enter__.return_value
+            client.send_message.return_value = {}
+            code, _, errors, _ = self.run_cli("send", b'{"to":"test@example.org","subject":"Test","text":"Hello"}')
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(client.send_message.call_args.kwargs["to_addrs"], ["test@example.org"])
+            self.assertEqual(client.send_message.call_args.args[0].get_content().strip(), "Hello")
+            code, _, _, _ = self.run_cli("send", b'{"to":"test@example.org,other@example.org","subject":"Test","text":"Hi"}')
+            self.assertNotEqual(code, 0)
+            client.send_message.assert_called_once()
+
     def test_inbox_is_readonly_bounded_and_utf8(self):
         def many_messages(command, *args):
             if command == "SEARCH":
@@ -92,7 +128,9 @@ class PilotMailTest(unittest.TestCase):
         self.client.select.assert_called_once_with("INBOX", readonly=True)
         self.client.logout.assert_called_once_with()
         self.assertIn("Привет".encode("utf-8"), output)
-        messages = json.loads(output)
+        listing = json.loads(output)
+        self.assertEqual(listing["nextBeforeUid"], 6)
+        messages = listing["items"]
         self.assertEqual([m["uid"] for m in messages], [100, 90, 81, 80, 73, 72, 71, 41, 32, 31, 30, 28, 9, 7, 6])
         self.assertEqual(messages[0], {
             "uid": 100,
@@ -125,7 +163,7 @@ class PilotMailTest(unittest.TestCase):
                 ]
                 code, output, errors, _ = self.run_cli("inbox")
                 self.assertEqual((code, errors), (0, ""))
-                self.assertIsNone(json.loads(output)[0]["snippet"])
+                self.assertIsNone(json.loads(output)["items"][0]["snippet"])
                 self.assertEqual(len(self.client.uid.call_args_list), 2)
                 self.assert_no_mutation()
 

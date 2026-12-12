@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { Approvals } from "../voice-pilot/approval-plugin/approvals.mjs";
-import { localPilot } from "../voice-pilot/approval-plugin/local.mjs";
+import { archivedDigest, localPilot } from "../voice-pilot/approval-plugin/local.mjs";
+import { overview } from "../voice-pilot/approval-plugin/overview.mjs";
 
 const NOW = Date.parse("2026-12-10T20:30:00Z");
 const objects = [
@@ -38,6 +39,60 @@ function fixture(t) {
   }
   return { dir, write, open };
 }
+
+test("historic deadlines and Wazzup messages stay separate from current pilot alerts", (t) => {
+  const f = fixture(t);
+  f.write("ledger/agreements.jsonl", [
+    { id: "old", what: "Check the invoice", due: "2026-12-09", status: "open" },
+    { id: "closed", what: "Paid", due: "2026-12-09", status: "done" },
+    { id: "today", what: "Call", due: "2026-12-10", status: "open" },
+  ].map((row) => JSON.stringify(row)).join("\n"));
+  f.write("ledger/inbox.jsonl", JSON.stringify({
+    id: "wazzup-old", source: "wazzup:whatsapp:15", chat_type: "whatsapp",
+    chat_id: "15", date: "2026-11-28T16:00:00Z", is_out: false, text: "Still available?",
+  }));
+  const archive = archivedDigest(f.dir, NOW);
+  assert.equal(archive.historical, true);
+  assert.deepEqual(archive.overdue.map(({ id }) => id), ["old"]);
+  assert.doesNotMatch(JSON.stringify(archive), /Still available|unanswered/);
+  assert.deepEqual(f.open().reads.digest().overdue, []);
+});
+
+test("Telegram via Wazzup never substitutes another channel, old texts or archived unanswered messages", async (t) => {
+  const live = fixture(t);
+  const archive = fixture(t);
+  const message = (chat_type, text, date, is_out = false) => JSON.stringify({
+    chat_type, text, date, is_out, source: `wazzup:${chat_type}:16`, chat_id: "16", channel_id: "test",
+  });
+  archive.write("ledger/inbox.jsonl", message("whatsapp", "November archive", "2026-11-27T15:00:00Z"));
+  live.write("ledger/inbox.jsonl", [
+    message("telegram", "old text", "2026-12-01T13:00:00Z"),
+    message("whatsapp", "wrong channel", "2026-12-10T19:00:00Z"),
+    message("telegram", "outgoing", "2026-12-10T19:02:00Z", true),
+    message("telegroup", "new group", "2026-12-10T18:00:00Z"),
+    message("telegram", "new direct", "2026-12-10T17:00:00Z"),
+  ].join("\n"));
+  const remote = {
+    wazzup: async () => ({ webhookReady: true, items: [] }),
+    amo: async () => { throw Error("offline"); },
+  };
+  const { reads } = overview(live.open().reads, remote, archive.dir, () => NOW);
+  for (const chatType of ["telegram", "тшг", "tgapi"]) {
+    const response = await reads.inbox({ chatType, days: 7 });
+    assert.deepEqual(response.items.map((m) => m.text), ["new group", "new direct"]);
+    assert.doesNotMatch(JSON.stringify(response), /November|wrong channel|old text|outgoing/);
+    assert.equal(response.historyComplete, false);
+    assert.deepEqual(response.unavailable, ["amo"]);
+  }
+  const status = await reads.wazzup({ chatType: "telegram", limit: 1 });
+  assert.deepEqual(status.items.map((m) => m.text), ["new group"]);
+  const empty = await reads.inbox({ chatType: "telegram", start: "2026-12-10T19:00:00Z" });
+  assert.deepEqual(empty.items, []);
+  assert.equal(empty.historyComplete, false);
+  await assert.rejects(reads.inbox({ chatType: "unknown" }));
+  await assert.rejects(reads.inbox({ days: -1 }));
+  assert.doesNotMatch(JSON.stringify(await reads.digest()), /November archive/);
+});
 
 test("only executed approvals produce object rows; replay survives reopening the database", (t) => {
   const f = fixture(t);
@@ -152,7 +207,9 @@ test("Moscow deadlines, open tasks, and approved digest settings", (t) => {
   }, id);
   const remind = (id, due) => actions["reminder.create"].execute({ objectId: "beta", title: id, due }, id);
   assert.equal(reads.schedule(), undefined);
-  assert.deepEqual(reads.digest(), { schedule: undefined, overdue: [], soon: [], unanswered: [] });
+  const initial = reads.digest();
+  assert.equal(initial.questions.counts.open, 0);
+  assert.deepEqual([initial.schedule, initial.overdue, initial.soon, initial.unanswered], [undefined, [], [], []]);
   assert.throws(() => record("impossible", "2026-02-30"), TypeError);
   assert.throws(() => remind("unspecified time", "2026-12-11"), TypeError);
   assert.throws(() => actions["digest.schedule"].execute({ hour: 8, minute: 60 }, "bad-schedule"), TypeError);

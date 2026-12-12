@@ -35,6 +35,9 @@ const file = { id: "file1", parents: ["before"], mimeType: "application/pdf", tr
 const task = { id: "T-task", title: "Call", checked: 0, start: OLD_START };
 
 const services = {
+  "GET /v2/task": { items: [task] },
+  "GET /v3/channels": [{ channelId: ROUTE.channelId, transport: "tgapi", state: "active" }],
+  "GET /healthz": { ok: true },
   "POST /v2/task": ({ body }) => ({ id: "T-task", title: body.title, projectId: body.projectId, start: body.start, useTime: true }),
   "GET /v2/task/T-task": task,
   "PATCH /v2/task/T-task": ({ body }) => ({ ...task, ...body }),
@@ -61,10 +64,13 @@ const services = {
 
 function fakeServices() {
   const calls = [];
+  let hook = { webhooksUri: "https://old.example.test/webhook", subscriptions: { messagesAndStatuses: true } };
   const fetch = async (url, init = {}) => {
     const key = `${init.method ?? "GET"} ${new URL(url).pathname}`;
     const body = init.body === undefined ? undefined : JSON.parse(init.body);
     calls.push({ key, body, headers: new Headers(init.headers) });
+    if (key === "PATCH /v3/webhooks") hook = body;
+    if (key.endsWith(" /v3/webhooks")) return Response.json(hook);
     const answer = services[key];
     if (answer === undefined) return Response.json({ error: `unexpected ${key}` }, { status: 404 });
     const value = typeof answer === "function" ? answer({ body }) : answer;
@@ -74,6 +80,21 @@ function fakeServices() {
 }
 
 const workspace = mkdtempSync(join(tmpdir(), "pilot-capabilities-"));
+env.PILOT_WAZZUP_DIR = workspace;
+writeFileSync(join(workspace, "origin"), "https://pilot-offline.trycloudflare.com");
+writeFileSync(join(workspace, "receiver.json"), JSON.stringify({ wazzup: { webhook_secret: "a".repeat(64) } }));
+const bin = join(workspace, "gog");
+writeFileSync(bin, `#!/bin/sh
+case "$*" in
+  *"gmail send --to=owner@example.test --subject=Test --body=Hi") echo '{"messageId":"sent-mail"}';;
+  *"drive get --fields="*" -- after") echo '{"file":{"id":"after","name":"Test","mimeType":"application/vnd.google-apps.folder","trashed":false}}';;
+  *"drive inventory --parent=after --max=200") echo '{"items":[{"id":"file1","name":"Test.txt","parentId":"after","size":2,"mimeType":"text/plain"}],"truncated":false}';;
+  *"drive download file1 "*)
+    for arg do case "$arg" in --out=*) printf 'Hi' > "\${arg#--out=}";; esac; done
+    echo '{"size":2}';;
+  *) exit 1;;
+esac
+`, { mode: 0o700 });
 mkdirSync(join(workspace, "ledger"));
 writeFileSync(join(workspace, "objects.json"), JSON.stringify({ objects: [{
   id: "alpha", name: "Apartment A", channels: ["telegram:150034"],
@@ -90,9 +111,23 @@ function setup() {
   const mail = [];
   const cards = [];
   const local = localPilot({ db, workspaceDir: workspace });
+  const google = remoteActions({
+    env: { PILOT_GOG_BIN: bin, PILOT_GOG_ACCOUNT: "test@example.test", PILOT_GOOGLE_ACTIONS: "1", PATH: process.env.PATH },
+    sendFile: async (_path, caption) => { mail.push(caption); return "123"; },
+  });
   const actions = {
     ...local.actions,
     ...remoteActions({ env, fetch: fake.fetch }),
+    "drive.zip": google["drive.zip"],
+    "gmail.send": {
+      ...google["gmail.send"],
+      execute: async (details) => {
+        const result = await google["gmail.send"].execute(details);
+        mail.push(result.reference);
+        return result;
+      },
+    },
+    "mailru.send": { available: () => true, execute: async (data) => { mail.push(data); return { reference: "sent-mailru" }; } },
     "mailru.archive": { available: () => true, execute: async (data) => { mail.push(data); return { reference: `mailru:INBOX:42:${data.uid}` }; } },
   };
   const reads = {
@@ -122,7 +157,8 @@ function setup() {
     });
     return replies.at(-1);
   };
-  return { db, chat, rows, read, propose, click, fake, mail, snapshot: () => JSON.stringify([rows(), fake.writes(), mail]) };
+  return { db, chat, rows, read, propose, click, fake, mail, questions: local.reads.questions,
+    snapshot: () => JSON.stringify([rows(), fake.writes(), mail]) };
 }
 
 async function approve(ctx, kind, details) {
@@ -191,6 +227,38 @@ const actions = {
       assert.equal(call.body.text, "On my way");
     },
   },
+  "wazzup.connect": {
+    details: {}, how: "переключение приёмника сохраняет подписки",
+    check: (ctx) => assert.deepEqual(one(ctx, "PATCH /v3/webhooks").body.subscriptions, { messagesAndStatuses: true }),
+  },
+  "gmail.send": {
+    details: { to: "owner@example.test", subject: "Test", text: "Hi" }, how: "письмо Gmail с подтверждением провайдера",
+    check: (ctx) => assert.deepEqual(ctx.mail, ["sent-mail"]),
+  },
+  "mailru.send": {
+    details: { to: "owner@example.test", subject: "Test", text: "Hi" }, how: "письмо Mail.ru с проверенным адресатом",
+    check: (ctx) => assert.deepEqual(ctx.mail, [{ to: "owner@example.test", subject: "Test", text: "Hi" }]),
+  },
+  "drive.zip": {
+    details: { folderId: "after", title: "Test" }, how: "архив целиком доставлен один раз",
+    check: (ctx) => assert.deepEqual(ctx.mail, ["Test · 1 файлов"]),
+  },
+  "object.create": {
+    details: { title: "B", address: "Street 2", stage: "Осмотр" },
+    how: "новая карточка открывается по адресу",
+    check: async (ctx) => assert.equal((await ctx.read("objects")).at(-1).address, "Street 2"),
+  },
+  "object.link": {
+    details: { objectId: "alpha", service: "amo", recordId: "123" },
+    how: "к объекту привязана сделка",
+    check: async (ctx) => assert.equal((await ctx.read("object", { objectId: "alpha" })).links.amo, "123"),
+  },
+  "budget.plan": {
+    details: { objectId: "alpha", purchaseKopecks: 100000000, saleKopecks: 150000000,
+      estimateKopecks: 30000000, otherForecastKopecks: 5000000 },
+    how: "прогноз прибыли из подтверждённого плана",
+    check: async (ctx) => assert.equal((await ctx.read("portfolio"))[0].budget.expectedProfitKopecks, 15000000),
+  },
   "gmail.archive": {
     details: { messageId: "mail-1" },
     how: "письмо убрано из Входящих: POST .../messages/mail-1/modify",
@@ -243,6 +311,15 @@ const actions = {
     how: "сводка в 08:15 МСК",
     check: async (ctx) => assert.deepEqual(await ctx.read("schedule"), { hour: 8, minute: 15, enabled: true, timeZone: "Europe/Moscow" }),
   },
+  "question.update": {
+    needs: [["agreement.record", record]],
+    details: ctx => {
+      const { id, version } = ctx.questions().items[0];
+      return { questionId: id, version, operation: "snooze", reason: "Проверю позже", until: START };
+    },
+    how: "отложить вопрос без переноса обязательства",
+    check: ctx => assert.equal(ctx.questions().counts.deferred, 1),
+  },
   "digest.pause": {
     needs: [["digest.schedule", { hour: 8, minute: 15 }]],
     details: {},
@@ -252,7 +329,7 @@ const actions = {
 };
 
 const views = {
-  capabilities: { how: "19 действий, все доступны", check: (v) => assert.deepEqual(v.filter(({ enabled }) => !enabled), []) },
+  capabilities: { how: "все действия доступны", check: (v) => assert.deepEqual(v.filter(({ enabled }) => !enabled), []) },
   menu: { how: "подсказка с кнопками отправлена", check: (v) => assert.equal(v.sent, true) },
   pending: {
     how: "1 предложение ждёт подтверждения",
@@ -260,6 +337,17 @@ const views = {
     check: (v) => assert.equal(v.length, 1),
   },
   objects: { how: "1 карточка объекта", check: (v) => assert.deepEqual(v.map(({ id }) => id), ["alpha"]) },
+  portfolio: { how: "сроки платежей по объектам", check: (v) => assert.equal(v[0].object, "Apartment A") },
+  scenario: {
+    details: { purchase: 11800000, sale: 15600000, renovation: 1800000, other: 300000,
+      dailyCost: 2000, days: 100, targetProfit: 2000000, delayDays: 60, discount: 500000 },
+    how: "торг и прибыль с задержкой и скидкой",
+    check: (v) => {
+      assert.equal(v.profit, 880000);
+      assert.equal(v.costOfDelay, 120000);
+      assert.equal(v.maxPurchase, 10680000);
+    },
+  },
   object: {
     details: { objectId: "alpha" },
     how: "карточка, бюджет и чат объекта",
@@ -270,11 +358,16 @@ const views = {
     },
   },
   inbox: { how: "сообщения с пометкой untrusted", check: (v) => assert.ok(v.length === 1 && v.every(({ untrusted }) => untrusted)) },
+  questions: {
+    how: "открытые вопросы с источником",
+    prepare: ctx => approve(ctx, "agreement.record", record),
+    check: value => assert.equal(value.items[0].last.source, record.source),
+  },
   digest: {
     how: "просрочено, ближайшее, без ответа",
     prepare: (ctx) => approve(ctx, "digest.schedule", { hour: 8, minute: 15 }),
     check: (v) => {
-      assert.deepEqual(Object.keys(v).sort(), ["overdue", "schedule", "soon", "unanswered"]);
+      assert.equal(v.questions.counts.open, 0);
       assert.equal(v.unanswered.length, 1);
     },
   },
@@ -284,6 +377,8 @@ const views = {
     check: (v) => assert.equal(v.enabled, true),
   },
   calendar: { details: { start: START, end: END }, how: "события календаря", check: (v) => assert.equal(v.items[0].id, "meet") },
+  singularity: { how: "список задач", check: (v) => assert.equal(v.items[0].id, task.id) },
+  wazzup: { how: "статус каналов и получателя", check: (v) => assert.equal(v.webhookReady, false) },
   gmail: { details: { query: "invoice" }, how: "письма Gmail", check: (v) => assert.equal(v.items[0].id, "mail-1") },
   mailru: { how: "письма Mail.ru", check: (v) => assert.equal(v[0].uid, 17) },
   drive: { details: { folderId: "before", query: "quote" }, how: "файлы Drive", check: (v) => assert.equal(v.items[0].id, "file1") },
