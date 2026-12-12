@@ -100,7 +100,7 @@ export function inboxQuery({ chatType, chatId, channelId, days = 7, start, end, 
     const key = requireText(chatType, "chatType").trim().toLowerCase();
     chatType = channels.get(key) ?? key;
     if (!Object.hasOwn(groups, chatType) && !Object.values(groups).includes(chatType)) {
-      throw Error("Уточни канал Wazzup: Telegram, WhatsApp или MAX");
+      throw Error("Уточни канал: Telegram, WhatsApp или MAX");
     }
   }
   if (chatId !== undefined) requireText(chatId, "chatId");
@@ -406,19 +406,21 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
 
   function sent(from = 0, to = now()) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pilot_approvals'").get()) return [];
-    return db.prepare(`SELECT payload,result,started FROM pilot_approvals
-      WHERE kind='wazzup.send' AND status='done' AND started BETWEEN ? AND ? ORDER BY started DESC`)
-      .all(from, to).map(({ payload, result, started }) => {
-        const { channelId, chatId, chatType, text } = JSON.parse(payload);
+    return db.prepare(`SELECT kind,payload,result,started FROM pilot_approvals
+      WHERE kind IN ('wazzup.send','messenger.send') AND status='done' AND started BETWEEN ? AND ? ORDER BY started DESC`)
+      .all(from, to).map(({ kind, payload, result, started }) => {
+        const { channelId, chatId, chatType, text, snapshot } = JSON.parse(payload);
+        const provider = kind === "messenger.send" ? "direct" : "wazzup";
         const id = JSON.parse(result).reference;
         return { id, channelId, chatId, chatType, text, isOut: true, date: new Date(started).toISOString(),
-          chat: chatId, sender: "Ты", source: `wazzup:${chatType}:${chatId}#${id}`, untrusted: true };
+          chat: snapshot ?? chatId, sender: "Ты", source: `${provider}:${chatType}:${chatId}#${id}`, untrusted: true };
       });
   }
   function messages(at, from = 0) {
     const rows = readInbox(workspaceDir, at);
-    const seen = new Set(rows.map(m => `${m.channelId}:${m.id}`));
-    const outgoing = sent(from, at).filter(m => !seen.has(`${m.channelId}:${m.id}`));
+    const key = m => `${m.channelId}:${m.chatType}:${m.chatId}:${m.id}`;
+    const seen = new Set(rows.map(key));
+    const outgoing = sent(from, at).filter(m => !seen.has(key(m)));
     return [...rows, ...outgoing].sort((a, b) => b.date.localeCompare(a.date));
   }
 

@@ -28,7 +28,7 @@ export function coverageLine(coverage, extra) {
     gaps.push("часть входящих amoCRM не удалось сопоставить с журналом");
   }
   if (coverage) {
-    if (!coverage.lastInbound) gaps.push("в журнале Wazzup пока нет входящих");
+    if (!coverage.lastInbound) gaps.push("в журнале пока нет входящих");
     if (coverage.journal?.failed || coverage.journal?.backlog || coverage.journal?.skipped) gaps.push("журнал неполный");
     if (coverage.pending) gaps.push(`ждут разбора: ${coverage.pending}`);
     if (coverage.incomplete) gaps.push(`не полностью прочитано: ${coverage.incomplete}`);
@@ -101,7 +101,7 @@ export function formatDigest(now, digest, extra) {
   return `${body.length <= max ? body : `${body.slice(0, max)}…`}\n\n${footer}`;
 }
 
-export async function sendNotices({ reads, deliver, send, now, supplement, attention }) {
+export async function sendNotices({ reads, recipients, now, supplement, attention }) {
   const schedule = reads.schedule();
   const [date, time] = msk.format(now).split(" ");
   const [hour, minute] = time.split(":").map(Number);
@@ -109,28 +109,37 @@ export async function sendNotices({ reads, deliver, send, now, supplement, atten
   const evening = schedule?.eveningHour != null && minutes >= schedule.eveningHour * 60 + schedule.eveningMinute;
   const period = evening || schedule?.hour >= 12 ? "evening" : "morning";
   const digest = await reads.digest({ period });
+  // One notice is built once and delivered to every owner; an unreachable chat must not block the others.
+  async function deliver(key, build) {
+    let message;
+    let failure;
+    for (const recipient of recipients) {
+      try { await recipient.deliver(key, async () => recipient.send(...(message ??= await build()))); }
+      catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
+  }
   let sent = 0;
   for (const reminder of digest.overdue.filter(({ kind }) => kind === "reminder")) {
     const heading = reminder.objectId ? `Напоминание · ${reminder.objectId}` : "Напоминание";
-    if (await deliver(`reminder:${reminder.id}`, () => send(`${heading}\n• ${reminder.title} · ${reminder.due}`))) sent++;
-    if (sent >= 8) break;
+    await deliver(`reminder:${reminder.id}`, () => [`${heading}\n• ${reminder.title} · ${reminder.due}`]);
+    if (++sent >= 8) break;
   }
   for (const q of attention?.(schedule?.enabled && schedule.alerts) ?? []) {
     const wake = q.until;
-    const key = `attention:${q.id}:${q.due ?? ""}:${q.until ?? ""}`;
-    if (await deliver(key, () => send(`${wake ? "Вернуться к вопросу" : "Срочно"} · ${questionLine(q, digest.questions.objects)}`,
-      [[questionButton(q)]]))) sent++;
-    if (sent >= 4) break;
+    await deliver(`attention:${q.id}:${q.due ?? ""}:${q.until ?? ""}`, () => [
+      `${wake ? "Вернуться к вопросу" : "Срочно"} · ${questionLine(q, digest.questions.objects)}`, [[questionButton(q)]]]);
+    if (++sent >= 4) break;
   }
   if (!schedule?.enabled) return;
   if (minutes >= schedule.hour * 60 + schedule.minute && (period === "evening" || hour < 12)) {
     await deliver(`digest:${date}:${period}`, async () => {
       const extra = await supplement?.(period);
-      return send(formatDigest(now, await reads.digest({ period }), extra), reviewButtons);
+      return [formatDigest(now, await reads.digest({ period }), extra), reviewButtons];
     });
   }
   if (schedule.weekly && hour >= 19 && new Date(`${date}T00:00:00Z`).getUTCDay() === 0) {
-    await deliver(`digest:${date}:week`, async () => send(formatDigest(now, await reads.digest({ period: "week" }),
-      await supplement?.("week")), reviewButtons));
+    await deliver(`digest:${date}:week`, async () => [formatDigest(now, await reads.digest({ period: "week" }),
+      await supplement?.("week")), reviewButtons]);
   }
 }

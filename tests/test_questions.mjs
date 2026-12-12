@@ -42,7 +42,7 @@ function fixture(t) {
       auth: { isAuthorizedSender: true }, callback: { chatId: sender, payload: button.callback_data.slice(6) },
       respond: { reply: async ({ text }) => send(text), clearButtons: async () => {} },
     });
-    const notify = () => sendNotices({ reads: local.reads, deliver: chat.deliver, send, now: at, supplement, attention: local.questions.attention });
+    const notify = () => sendNotices({ reads: local.reads, recipients: [{ send, deliver: chat.deliver }], now: at, supplement, attention: local.questions.attention });
     return { ...local, review, chat, click, notify };
   }
   return { sent, send, open, append, set: value => { at = Date.parse(value); } };
@@ -121,25 +121,26 @@ test("a changed question cancels the old reply; a confirmed outbound appears onc
   let calls = 0;
   const ctx = f.open(async ({ text, open, out }) => ({ items: out ? [] : [
     open.length ? { ...moved, target: open[0].id, quote: text } : { ...promise, quote: text },
-  ] }), {}, { "wazzup.send": { available: () => true, execute: () => ({ reference: `msg${++calls}` }) } });
-  f.append("a", "Смету скину завтра");
+  ] }), {}, { "messenger.send": { available: () => true, execute: () => ({ reference: `msg${++calls}` }) } });
+  const direct = { channel_id: "direct:whatsapp:11", source: "direct:whatsapp:79001234567#a" };
+  f.append("a", "Смету скину завтра", direct);
   await ctx.review.tick();
   const { id } = ctx.reads.questions().items[0];
   const text = "Во сколько пришлёте смету?";
   const propose = async () => {
     const { route, version } = ctx.reads.questions({ questionId: id });
-    await ctx.chat.propose("wazzup.send", { ...route, questionId: id, version, text });
+    await ctx.chat.propose("messenger.send", { ...route, questionId: id, version, text });
     return f.sent.at(-1).buttons[0][0];
   };
   const button = await propose();
-  f.append("b", "Переношу на пятницу");
+  f.append("b", "Переношу на пятницу", { ...direct, source: "direct:whatsapp:79001234567#b" });
   await ctx.review.tick();
   await ctx.click(button);
   assert.equal(calls, 0);
   await ctx.click(await propose());
   await ctx.review.tick();
   assert.deepEqual(ctx.reads.inbox({ direction: "outgoing" }).map(m => m.text), [text]);
-  f.append("msg1", text, { is_out: true });
+  f.append("msg1", text, { ...direct, source: "direct:whatsapp:79001234567#msg1", is_out: true });
   await ctx.review.tick();
   assert.equal(ctx.reads.inbox({ direction: "outgoing" }).length, 1);
   assert.equal(ctx.reads.questions().counts.open, 1);

@@ -29,6 +29,9 @@ try {
   });
   const read = async (view, details) => JSON.parse((await tool.execute("probe", { view, details })).content[0].text);
   const status = await read("connections");
+  for (const { chatType, online, inbox } of status.messengers) {
+    console.log(`Личный ${chatType}:`, online ? "подключён" : "нет связи", "приём:", inbox);
+  }
   console.log("Чтение:", status.readable.join(", "));
   console.log("Нет ответа:", status.unavailable.join(", ") || "—");
   if (status.unavailable.length) process.exitCode = 1;

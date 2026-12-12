@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import http.client
 import json
 import queue
 import sys
@@ -241,6 +242,10 @@ def handle_payload(c: dict, payload: dict, via: str = "webhook", enqueue: bool =
             if not isinstance(mid, str) or not mid or mid in seen:
                 continue
             rec = to_record(m, via)
+            if rec["chat_type"] in ("telegram", "whatsapp", "max") and rec["type"] == "text" and not rec["content_uri"]:
+                direct = Path(c["ledger_dir"]).parent.parent / "direct" / rec["chat_type"]
+                if (direct / "inbox").exists() and (direct / "client.sock").is_socket():
+                    continue
             if not rec["text"] and not rec["content_uri"]:
                 continue
             append_record(c, rec)
@@ -273,12 +278,41 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def pairing(self):
+        upstream = http.client.HTTPConnection("127.0.0.1", 8790, timeout=65)
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= size <= 16384:
+                return self._reply(413, {"error": "invalid payload size"})
+            self.connection.settimeout(10)
+            upstream.request(self.command, "/messengers", self.rfile.read(size),
+                             {"Content-Type": self.headers.get_content_type()})
+            response = upstream.getresponse()
+            body = response.read()
+        except (ValueError, OSError, http.client.HTTPException):
+            return self._reply(503, {"error": "pairing unavailable"})
+        finally:
+            upstream.close()
+        self.send_response(response.status)
+        self.send_header("Content-Type", response.getheader("Content-Type"))
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if policy := response.getheader("Content-Security-Policy"):
+            self.send_header("Content-Security-Policy", policy)
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
+        if self.path.split("?")[0] == "/messengers":
+            return self.pairing()
         if self.path == "/healthz":
             return self._reply(200, {"ok": True})
         self._reply(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/messengers":
+            return self.pairing()
         expected = "/hooks/wazzup/" + CFG["wazzup"]["webhook_secret"]
         if self.path.split("?")[0] != expected:
             return self._reply(403, {"error": "forbidden"})

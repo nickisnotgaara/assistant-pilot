@@ -35,6 +35,10 @@ command -v ffmpeg >/dev/null
 : "${TELEGRAM_BOT_TOKEN:?Set a dedicated test bot token}"
 : "${DEEPSEEK_API_KEY:?Set the direct DeepSeek API key}"
 [[ "$PILOT_VOICE_TELEGRAM_ID" =~ ^[1-9][0-9]+$ ]] || exit 2
+[[ "${PILOT_VOICE_TELEGRAM_MEMBERS:-}" =~ ^$|^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || {
+    echo "PILOT_VOICE_TELEGRAM_MEMBERS must be comma-separated Telegram IDs" >&2
+    exit 2
+}
 
 python="$(command -v python3)"
 if [[ -x "$root/.venv/bin/python" ]]; then python="$root/.venv/bin/python"; fi
@@ -80,6 +84,7 @@ if [[ $# = 0 || ! -f "$OPENCLAW_CONFIG_PATH" ]]; then
     trap 'rm -f -- "$candidate"' EXIT
     "$python" - "$root/voice-pilot" "$candidate" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -95,6 +100,9 @@ def merge(base, override):
             base[key] = value
 
 merge(config, approval)
+members = [m for m in os.environ.get("PILOT_VOICE_TELEGRAM_MEMBERS", "").split(",") if m]
+config["channels"]["telegram"]["allowFrom"] = list(dict.fromkeys(
+    [*config["channels"]["telegram"]["allowFrom"], *members]))
 config["plugins"]["load"]["paths"].append("${PILOT_DEEPSEEK_PROVIDER}")
 target.write_text(json.dumps(config, indent=2) + "\n")
 PY

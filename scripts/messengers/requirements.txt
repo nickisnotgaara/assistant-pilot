@@ -1,0 +1,5 @@
+Telethon==1.46.0
+neonize==0.12.4
+maxapi-python==2.5.0
+aiohttp==3.14.5
+qrcode[pil]==8.2

@@ -1,6 +1,8 @@
 // Offline check of every owner action and read view against fake services.
 // Run: node tests/check-capabilities.mjs
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pilotChat } from "../voice-pilot/approval-plugin/chat.mjs";
 import { intents } from "../voice-pilot/approval-plugin/intents.mjs";
 import { localPilot } from "../voice-pilot/approval-plugin/local.mjs";
+import { personalMessengers } from "../voice-pilot/approval-plugin/messengers.mjs";
 import { remoteActions, remoteReads } from "../voice-pilot/approval-plugin/remote.mjs";
 
 const OWNER = "11";
@@ -15,7 +18,7 @@ const START = "2033-04-07T11:05:00+03:00";
 const END = "2033-04-07T11:35:00+03:00";
 const OLD_START = "2033-04-06T09:00:00+03:00";
 const OLD_END = "2033-04-06T09:30:00+03:00";
-const ROUTE = { channelId: "3d1bac14-e89b-4a64-b4a2-c32b666af83d", chatType: "telegram", chatId: "150034" };
+const ROUTE = { channelId: "3d1bac14-e89b-4a64-b4a2-c32b666af83d", chatType: "telegroup", chatId: "150034" };
 const env = {
   SINGULARITY_TOKEN: "singularity-test",
   GOOGLE_ACCESS_TOKEN: "google-test",
@@ -80,6 +83,8 @@ function fakeServices() {
 }
 
 const workspace = mkdtempSync(join(tmpdir(), "pilot-capabilities-"));
+const direct = personalMessengers(workspace);
+const recipient = { channelId: "direct:telegram:11", chatType: "telegram", chatId: "42" };
 env.PILOT_WAZZUP_DIR = workspace;
 writeFileSync(join(workspace, "origin"), "https://pilot-offline.trycloudflare.com");
 writeFileSync(join(workspace, "receiver.json"), JSON.stringify({ wazzup: { webhook_secret: "a".repeat(64) } }));
@@ -117,6 +122,14 @@ function setup() {
   });
   const actions = {
     ...local.actions,
+    "messenger.send": {
+      ...direct.action,
+      execute: async (data) => {
+        const result = await direct.action.execute(data);
+        mail.push(result.reference);
+        return result;
+      },
+    },
     ...remoteActions({ env, fetch: fake.fetch }),
     "drive.zip": google["drive.zip"],
     "gmail.send": {
@@ -132,6 +145,7 @@ function setup() {
   };
   const reads = {
     ...local.reads,
+    ...direct.reads,
     ...remoteReads({ env, fetch: fake.fetch }),
     mailru: async () => [{ uid: 17, uidValidity: 42, sender: "office@example.test", subject: "Invoice", date: "2033-04-01", snippet: null }],
   };
@@ -217,6 +231,11 @@ const actions = {
     details: { leadId: 123, text: "Call tomorrow." },
     how: "примечание: POST /api/v4/leads/123/notes",
     check: (ctx) => assert.deepEqual(one(ctx, "POST /api/v4/leads/123/notes").body, [{ note_type: "common", params: { text: "Call tomorrow." } }]),
+  },
+  "messenger.send": {
+    details: { ...recipient, text: "Привет!" },
+    how: "личный контакт без входящих, только после подтверждения",
+    check: (ctx) => assert.deepEqual(ctx.mail, ["telegram-42-Привет!"]),
   },
   "wazzup.send": {
     details: { ...ROUTE, text: "On my way" },
@@ -329,6 +348,15 @@ const actions = {
 };
 
 const views = {
+  contacts: {
+    how: "имя из адресной книги с эмодзи и разным регистром",
+    details: { chatType: "telegram", query: "душа   МОЯ" },
+    check: v => assert.deepEqual(v.items, [{ ...recipient, label: "Душа моя ❤️", exact: true }]),
+  },
+  messengers: {
+    how: "три независимых подключения",
+    check: v => assert.deepEqual(v.filter(m => m.online).map(m => m.chatType), ["telegram", "whatsapp", "max"]),
+  },
   capabilities: { how: "все действия доступны", check: (v) => assert.deepEqual(v.filter(({ enabled }) => !enabled), []) },
   menu: { how: "подсказка с кнопками отправлена", check: (v) => assert.equal(v.sent, true) },
   pending: {
@@ -430,10 +458,24 @@ async function report(section, name, how, run) {
   }
 }
 
+const bridge = spawn("python3", ["tests/personal_contacts.py", workspace], { stdio: ["ignore", "pipe", "inherit"] });
 try {
+  const ready = await Promise.race([once(bridge.stdout, "data"), once(bridge, "exit")]);
+  assert.equal(String(ready[0]).trim(), "ready");
   const sample = setup();
   const availableViews = ["capabilities", "menu", "pending", ...Object.keys(localPilot({ db: sample.db, workspaceDir: workspace }).reads),
-    ...Object.keys(remoteReads({ env, fetch: sample.fake.fetch })), "mailru"];
+    ...Object.keys(remoteReads({ env, fetch: sample.fake.fetch })), ...Object.keys(direct.reads), "mailru"];
+  for (const chatType of ["telegram", "whatsapp", "max"]) {
+    const { items } = await sample.read("contacts", { chatType, query: "Саша" });
+    assert.equal(items.length, 2);
+    assert.ok(items.every(m => m.chatType === chatType && m.channelId === `direct:${chatType}:11`));
+  }
+  await assert.rejects(sample.propose("messenger.send", { ...recipient, chatType: "max", text: "Нет" }), /изменился/);
+  await sample.propose("messenger.send", { ...recipient, text: "Проверка смены контакта" });
+  writeFileSync(join(workspace, "renamed"), "");
+  assert.match(await sample.click("approve"), /Не выполнено/);
+  assert.deepEqual(sample.mail, []);
+  rmSync(join(workspace, "renamed"));
   sample.db.close();
   assert.deepEqual(Object.keys(actions).sort(), Object.keys(intents).sort(), "Каждое действие должно иметь сценарий");
   assert.deepEqual(Object.keys(views).sort(), availableViews.sort(), "Каждое чтение должно иметь сценарий");
@@ -445,6 +487,7 @@ try {
     await report("ЧТЕНИЯ", view, testCase.how, () => checkView(view, testCase));
   }
 } finally {
+  bridge.kill();
   rmSync(workspace, { recursive: true, force: true });
 }
 

@@ -35,10 +35,12 @@ export function overview(local, remote, archiveDir, now = Date.now) {
   async function inbox(details) {
     const scope = inboxQuery(details, now());
     const { chatType, chatId, channelId, direction, from, to, archive, limit } = scope;
-    const checkCrm = !archive && !chatId && !channelId && !chatType?.endsWith("group");
+    const messengers = await remote.messengers?.();
+    const direct = messengers?.some(m => m.chatType === chatType && m.inbox);
+    const checkCrm = !direct && !archive && !chatId && !channelId && !chatType?.endsWith("group");
     const { sources, unavailable, partial } = await collect({
       journal: () => local.inbox({ ...scope, limit: limit + 1 }),
-      wazzup: () => remote.wazzup(),
+      ...(!direct && remote.wazzup && { wazzup: () => remote.wazzup() }),
       ...(checkCrm && { amo: () => remote.amo({ wazzupEvents: scope }) }),
     });
     const messages = sources.journal ?? [];
@@ -46,7 +48,9 @@ export function overview(local, remote, archiveDir, now = Date.now) {
     return {
       chatType: chatType ?? "all", direction, start: new Date(from).toISOString(), end: new Date(to).toISOString(),
       historical: archive, historyComplete: false, unavailable, partial,
-      webhookReady: sources.wazzup?.webhookReady ?? null, addressChanged: sources.wazzup?.addressChanged ?? false,
+      messengers, direct,
+      webhookReady: sources.wazzup?.webhookReady ?? null,
+      addressChanged: sources.wazzup?.addressChanged ?? false,
       items: messages.slice(0, limit), crmChecked: Boolean(sources.amo),
       crmEvents: matchEvents(sources.amo?.items ?? [], messages.slice(0, limit)),
       coverage: "items — тексты из журнала. crmEvents — события Wazzup в amoCRM без текста, могут совпадать с журналом. Пустая выборка не доказывает отсутствие сообщений или ответов.",
@@ -73,7 +77,7 @@ export function overview(local, remote, archiveDir, now = Date.now) {
       },
       gmail: () => remote.gmail({ query: "in:inbox newer_than:1d" }),
       mailru: () => remote.mailru({ days: 1 }),
-      wazzup: () => remote.wazzup(),
+      ...(remote.wazzup && { wazzup: () => remote.wazzup() }),
     };
   }
   async function supplement(period) {
@@ -108,6 +112,7 @@ export function overview(local, remote, archiveDir, now = Date.now) {
       ...local, ...remote,
       inbox,
       wazzup(details = {}) {
+        if (!remote.wazzup) throw Error("Wazzup не настроен. Для личных аккаунтов используй messengers");
         return Object.keys(details).length ? inbox(details) : remote.wazzup();
       },
       async connections() {
@@ -115,6 +120,7 @@ export function overview(local, remote, archiveDir, now = Date.now) {
           ...requests(), drive: () => remote.drive({ folderId: "root" }), amo: () => remote.amo({ pipelines: true }),
         });
         return {
+          messengers: await remote.messengers?.(),
           checkedAt: new Date(now()).toISOString(), readable: Object.keys(sources), unavailable,
           wazzup: sources.wazzup, lastInbound: local.inbox({ direction: "incoming" })[0]?.date ?? null,
         };

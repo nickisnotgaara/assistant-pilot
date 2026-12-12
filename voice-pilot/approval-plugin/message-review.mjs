@@ -179,7 +179,7 @@ export function messageReview({ db, local, reads, workspace, now = Date.now, ext
       const contact = local.knownContact(m);
       enqueue(journalMessage({
         id: m.id, channel_id: m.channelId, chat_type: m.chatType, chat_id: m.chatId,
-        text: m.text, date: m.date, source: m.source, is_out: true, sender: contact?.chat ?? m.chatId,
+        text: m.text, date: m.date, source: m.source, is_out: true, sender: contact?.chat ?? m.chat,
       }, local));
     }
     const batch = db.prepare(`SELECT id,data,attempts FROM pilot_messages

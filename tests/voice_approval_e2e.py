@@ -20,6 +20,12 @@ OWNER = 12345678
 USER = {"id": OWNER, "is_bot": False, "first_name": "Tester"}
 BOT = {"id": 777000, "is_bot": True, "first_name": "Pilot", "username": "pilot_offline_bot"}
 CHAT = {"id": OWNER, "type": "private", "first_name": "Tester"}
+MEMBER_ID = 87654321
+MEMBER = {"id": MEMBER_ID, "is_bot": False, "first_name": "Client"}
+MEMBER_CHAT = {"id": MEMBER_ID, "type": "private", "first_name": "Client"}
+FOREIGN_ID = 99999999
+FOREIGN = {"id": FOREIGN_ID, "is_bot": False, "first_name": "Stranger"}
+FOREIGN_CHAT = {"id": FOREIGN_ID, "type": "private", "first_name": "Stranger"}
 REMINDER = {"kind": "reminder.create", "details": {
     "objectId": "lenina-12", "title": "Request the invoice", "due": "2033-04-07T10:00:00+03:00",
 }}
@@ -32,6 +38,7 @@ PLANS = {
     14: ("pilot_propose", MAIL),
     20: ("pilot_read", {"view": "object", "details": {"objectId": "lenina-12"}}),
     21: ("pilot_read", OBJECTS),
+    30: ("pilot_propose", REMINDER),
 }
 
 
@@ -107,7 +114,9 @@ class Api(http.server.BaseHTTPRequestHandler):
             return self.write_json(updates)
         if name == "sendMessage":
             with self.changed:
-                posted = {**payload, "message_id": 1000 + len(self.messages), "chat": CHAT, "date": int(time.time()), "from": BOT}
+                chat = next((c for c in (CHAT, MEMBER_CHAT, FOREIGN_CHAT) if str(c["id"]) == str(payload["chat_id"])),
+                            {"id": int(payload["chat_id"]), "type": "private", "first_name": "User"})
+                posted = {**payload, "message_id": 1000 + len(self.messages), "chat": chat, "date": int(time.time()), "from": BOT}
                 self.messages.append(posted)
                 self.changed.notify_all()
             return self.write_json(posted)
@@ -160,8 +169,8 @@ class Api(http.server.BaseHTTPRequestHandler):
             cls.changed.notify_all()
 
     @classmethod
-    def text(cls, id, text):
-        cls.deliver(message={"message_id": id, "from": USER, "chat": CHAT, "date": int(time.time()), "text": text})
+    def text(cls, id, text, user=USER, chat=CHAT):
+        cls.deliver(message={"message_id": id, "from": user, "chat": chat, "date": int(time.time()), "text": text})
 
     @classmethod
     def voice(cls, id, name):
@@ -186,10 +195,11 @@ class Api(http.server.BaseHTTPRequestHandler):
                                      f"Plans: {cls.plans!r}")
 
     @classmethod
-    def wait(cls, predicate, begin=0, timeout=25):
+    def wait(cls, predicate, begin=0, timeout=25, chat=None):
         with cls.changed:
             def match():
-                return next((m for m in cls.messages[begin:] if predicate(m)), None)
+                return next((m for m in cls.messages[begin:]
+                             if (chat is None or m["chat"]["id"] == chat) and predicate(m)), None)
             message = cls.changed.wait_for(match, timeout=timeout)
             if not message:
                 raise AssertionError(f"Expected a Telegram reply; got {cls.messages[begin:]!r}. "
@@ -217,6 +227,7 @@ def test_gateway(state, server):
     base = json.loads((ROOT / "voice-pilot/openclaw.json").read_text())
     base["gateway"]["port"] = gateway_port
     base["channels"]["telegram"]["apiRoot"] = f"http://127.0.0.1:{server.server_port}"
+    base["channels"]["telegram"]["allowFrom"] = [str(OWNER), str(MEMBER_ID)]
     base["agents"]["defaults"]["model"]["primary"] = "localtest/test"
     base["models"] = {"providers": {"localtest": {
         "api": "openai-completions", "apiKey": "test", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
@@ -253,7 +264,8 @@ def test_gateway(state, server):
                 card = Api.wait(lambda m: bool(m.get("reply_markup")), begin)
                 Api.click(card, "approve", "approve")
                 Api.click(card, "approve", "replayed")
-                Api.wait(lambda m: "Выполнено" in m["text"])
+                done = Api.wait(lambda m: "Выполнено" in m["text"])
+                Api.wait(lambda m: m is not done and "Выполнено" in m["text"])
                 assert count() == 1
 
             replies = len(Api.tool_replies)
@@ -267,7 +279,7 @@ def test_gateway(state, server):
             card = Api.wait(lambda m: bool(m.get("reply_markup")), begin)
             assert "Mail.ru" in card["text"] and "UID письма: 17" in card["text"]
             Api.click(card, "approve", "mail-approve")
-            Api.wait(lambda m: "Выполнено" in m["text"], begin)
+            Api.wait(lambda m: "mailru:INBOX:42:17" in m.get("text", ""), begin)
             calls = [json.loads(line) for line in mail_script.with_suffix(".log").read_text().splitlines()]
             assert calls == [["inbox", '{"uid":17}'], ["archive", '{"uid":17,"uidValidity":42}']], calls
 
@@ -323,6 +335,32 @@ def test_gateway(state, server):
                 assert transcript[:60] in request, (transcript, request[-600:])
                 assert any(read in reply for reply in Api.tool_replies[replies:])
 
+            begin = len(Api.messages)
+            Api.text(29, "Меню", MEMBER, MEMBER_CHAT)
+            Api.wait(lambda m: "Что проверим" in m.get("text", ""), begin, chat=MEMBER_ID)
+            assert all(n != 29 for n, _ in Api.plans) and not any(m["chat"]["id"] == OWNER for m in Api.messages[begin:])
+            Api.text(30, "Propose a reminder for the invoice", MEMBER, MEMBER_CHAT)
+            card = Api.wait(lambda m: "pflip:approve:" in str(m.get("reply_markup")), begin, chat=MEMBER_ID)
+            assert not any(m["chat"]["id"] == OWNER and m.get("reply_markup") for m in Api.messages[begin:])
+            with sqlite3.connect(db) as conn:
+                count = lambda: conn.execute("SELECT count(*) FROM pilot_local_events").fetchone()[0]
+                before, messages = count(), len(Api.messages)
+                Api.click(card, "approve", "owner-on-member-card")
+                time.sleep(2)
+                pending = conn.execute("SELECT id FROM pilot_approvals WHERE owner=? AND status='pending'",
+                                       (str(MEMBER_ID),)).fetchall()
+                assert count() == before and len(pending) == 1 and pending[0][0] in str(card["reply_markup"]), (
+                    "The owner's click must leave the member's card pending")
+                assert all(m["chat"]["id"] == MEMBER_ID and not m.get("reply_markup")
+                           for m in Api.messages[messages:]), "The owner's click must not send a reply or a new card"
+                Api.click(card, "approve", "member-approve", MEMBER)
+                Api.wait(lambda m: "Выполнено" in m.get("text", ""), begin, chat=MEMBER_ID)
+                assert count() == before + 1
+            Api.text(31, "Меню", FOREIGN, FOREIGN_CHAT)
+            time.sleep(2)
+            assert not any(m["chat"]["id"] == FOREIGN_ID for m in Api.messages), "An account outside the allowlist gets nothing"
+            print("Second owner: own menu and own card; the first owner cannot press it; a stranger gets nothing.")
+
             if "--soak" in sys.argv:
                 checks = [
                     ("Что по Ленина?", {"view": "object", "details": {"objectId": "lenina-12"}}, "Электрик"),
@@ -350,6 +388,7 @@ def test_gateway(state, server):
         except BaseException:
             log.seek(0)
             print("User texts:", [text[-400:] for text in Api.user_texts[-4:]], file=sys.stderr)
+            print("Bot messages:", [(m["chat"]["id"], str(m.get("text", ""))[:90]) for m in Api.messages[-8:]], file=sys.stderr)
             print("Tool replies:", [reply[:600] for reply in Api.tool_replies[-3:]], file=sys.stderr)
             lines = [line for line in log if "startup phase" not in line and "worker startup state" not in line]
             lines += [line for logfile in (state / "logs").glob("*.log") for line in logfile.read_text().splitlines()

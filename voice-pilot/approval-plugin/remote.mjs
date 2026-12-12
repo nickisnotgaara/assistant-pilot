@@ -634,7 +634,7 @@ async function chatEvents({ amo, amoOrigin }, { from, to, direction, chatType, l
 
 function googleEnv(env) {
   return Object.fromEntries(["PATH", "HOME", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME", "XDG_STATE_HOME", "DISPLAY", "WAYLAND_DISPLAY"].filter((key) => env[key]).map((key) => [key, env[key]]));
+    "XDG_DATA_HOME", "XDG_STATE_HOME", "DISPLAY", "WAYLAND_DISPLAY", "GOG_KEYRING_PASSWORD"].filter((key) => env[key]).map((key) => [key, env[key]]));
 }
 
 async function gog(env, service, args, writing = false) {

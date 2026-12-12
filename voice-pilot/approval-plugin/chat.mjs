@@ -2,9 +2,9 @@ import { Approvals } from "./approvals.mjs";
 import { capabilities, intent } from "./intents.mjs";
 import { categories, clean, DAY, dateOf, keyOf, msk } from "./questions.mjs";
 import { coverageLine, formatDigest, questionButton, questionLine, reviewButtons } from "./notices.mjs";
+import { messengers } from "./messengers.mjs";
 
 const prefix = "pflip";
-const messengers = { telegram: "Telegram", whatsapp: "WhatsApp", max: "MAX" };
 const channels = Object.entries(messengers).map(([key, text]) => ({ text, callback_data: `${prefix}:inbox:${key}` }));
 const reconnect = [{ text: "Настроить приём Wazzup", callback_data: `${prefix}:menu:receiver` }];
 const moscow = new Intl.DateTimeFormat("ru-RU", {
@@ -43,13 +43,14 @@ function scheduleStatus(current) {
 const escape = (text) => String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 const shown = (result) => ({ content: [{ type: "text", text: JSON.stringify(result ?? null) }] });
 
-function recentMessages(channel, { items, crmEvents, unavailable, addressChanged, webhookReady }) {
+function recentMessages(channel, { items, crmEvents, unavailable, addressChanged, webhookReady, direct }) {
   const lines = [`${messengers[channel]} · входящие за 7 дней · МСК`];
-  if (addressChanged) lines.push("Адрес приёма изменился. Новые тексты пока не поступают.");
+  if (direct) lines.push("Личные сообщения поступают напрямую.");
+  else if (addressChanged) lines.push("Адрес приёма изменился. Новые тексты пока не поступают.");
   else if (!webhookReady) lines.push("Приём новых текстов не подтверждён.");
   const recent = crmEvents.filter(event => !event.matchedInJournal);
   if (items.length) {
-    lines.push("Журнал Wazzup:");
+    lines.push("Журнал сообщений:");
     for (const message of items.slice(0, 5)) {
       const text = message.text.length > 320 ? `${message.text.slice(0, 320)}…` : message.text;
       lines.push(`${stamp(message.date)} · ${message.sender || message.chat}: ${text || "[вложение]"}`);
@@ -67,7 +68,7 @@ function recentMessages(channel, { items, crmEvents, unavailable, addressChanged
   return lines.join("\n");
 }
 
-export function pilotChat({ db, owner, actions, reads, send, background, now = Date.now, remember }) {
+export function pilotChat({ db, owner, actions, reads, send, background, now = Date.now, remember, pair }) {
   const approvals = new Approvals(db, { now });
   const ownDm = (ctx) => ctx.channel === "telegram" && ctx.auth?.isAuthorizedSender === true &&
     ctx.isGroup === false && ctx.accountId === "default" && ctx.senderId === owner &&
@@ -80,7 +81,7 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       const lines = ["Что проверим? Можно написать или сказать голосом."];
       if (reads.schedule) lines.push(scheduleStatus(await reads.schedule()));
       if (approvals.pending(owner).length) lines.push("Есть карточки на согласование. Нажми «На подтверждение».");
-      await send(lines.join("\n"), menuButtons);
+      await send(lines.join("\n"), pair ? [...menuButtons, [{ text: "Мессенджеры", callback_data: "pflip:accounts" }]] : menuButtons);
       return { sent: true };
     },
   };
@@ -89,18 +90,20 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
     if (!Object.hasOwn(pilotViews, view)) throw Error("Unknown view");
     const result = await pilotViews[view](details);
     if (view === "inbox" || view === "wazzup") {
-      const connection = approvals.lastWazzupConnection(owner);
+      const connection = approvals.lastWazzupConnection();
       if (connection) result.lastConnectionAt = new Date(connection.started).toISOString();
     }
     return shown(result);
   }
 
+  const deliver = (key, sendNotice) => approvals.deliverNotice(`${owner}:${key}`, sendNotice);
+
   async function checkReceiver() {
-    const connection = approvals.lastWazzupConnection(owner);
+    const connection = approvals.lastWazzupConnection();
     if (!connection || !actions["wazzup.connect"]?.available()) return;
     const status = await reads.wazzup();
     if (!status.addressChanged) return;
-    await approvals.deliverNotice(`wazzup:address:${connection.id}`, () =>
+    await deliver(`wazzup:address:${connection.id}`, () =>
       send("У Wazzup сменился адрес приёма. Тексты новых сообщений не доходят. Нажми «Настроить приём Wazzup» и подтверди новый адрес. Входящие по данным amoCRM можно посмотреть кнопками ниже.",
         [reconnect, channels]));
   }
@@ -121,7 +124,7 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       : undefined;
     if (details?.objectId && reads.objects && !verified) throw Error("Unknown object");
     const { data } = intent(kind, details);
-    if (kind === "wazzup.send") verifyReply(data);
+    if (kind === "wazzup.send" || kind === "messenger.send") verifyReply(data);
     const check = await actions[kind].prepare?.(data);
     const { preview } = intent(kind, details, { object: verified?.address || verified?.name, target: check?.label });
     if (check?.snapshot) data.snapshot = check.snapshot;
@@ -309,6 +312,10 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
   async function callback(ctx) {
     if (!ownDm(ctx)) return { handled: true };
     const payload = ctx.callback.payload;
+    if (payload === "accounts") {
+      await accounts();
+      return { handled: true };
+    }
     const digest = /^report:(morning|evening|week|sources|settings|enable|pause)$/.exec(payload);
     const list = /^list:(mine|waiting|all|closed|promises):(\d{1,6})$/.exec(payload);
     const card = /^q:(view|resolve|snooze|reopen|draft|assign):([a-f0-9]{24}):(\d+)$/.exec(payload);
@@ -332,6 +339,9 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       if (menu[1] === "connections") {
         const report = await reads.connections();
         const lines = [`Отвечают: ${report.readable.join(", ") || "—"}`];
+        for (const { chatType, online, inbox } of report.messengers ?? []) {
+          lines.push(`Личный ${messengers[chatType]}: ${!online ? "нет связи" : inbox ? "подключён, приём включён" : "контакты и отправка"}`);
+        }
         if (report.unavailable.length) lines.push(`Нет ответа: ${report.unavailable.join(", ")}`);
         if (report.wazzup) {
           lines.push(report.wazzup.addressChanged ? "У Wazzup старый адрес приёма."
@@ -370,7 +380,7 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       }
       if (kind === "drive.zip") archive = data.title;
       scheduleChanged = kind === "digest.schedule" || kind === "digest.pause";
-      if (kind === "wazzup.send") verifyReply(data);
+      if (kind === "wazzup.send" || kind === "messenger.send") verifyReply(data);
       return actions[kind].execute(data, actionId);
     });
     if (archive && background) {
@@ -413,5 +423,11 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
     return { handled: true };
   }
 
-  return { read, propose, callback, checkReceiver, deliver: (key, sendNotice) => approvals.deliverNotice(key, sendNotice) };
+  async function accounts() {
+    if (!pair) return;
+    try { await pair(); }
+    catch { await send("Не удалось открыть управление аккаунтами. Проверь доступность мини-приложения и попробуй снова."); }
+  }
+
+  return { read, propose, callback, checkReceiver, deliver, accounts };
 }

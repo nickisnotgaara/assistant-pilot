@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мессенджеры</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.45 system-ui,sans-serif; }
+  body { max-width: 440px; margin: auto; padding: 18px; }
+  h1 { font-size: 24px; margin: 4px 0 16px; }
+  h2 { margin: 0; font-size: 18px; }
+  p { margin: 8px 0 16px; }
+  section { padding: 16px; border: 1px solid #8885; border-radius: 16px; margin: 12px 0; }
+  button, input:not([type=checkbox]) { display: block; box-sizing: border-box; width: 100%; padding: 12px; font: inherit; border-radius: 12px; margin: 8px 0; }
+  button { border: none; font-weight: 600; background: #1678ce; color: white; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  button.secondary { background: #8882; color: inherit; }
+  button.danger { background: #d831301a; color: #dc4848; }
+  input { border: 1px solid #8888; }
+  label { display: block; margin: 14px 0; }
+  img { display: block; width: min(100%,320px); margin: auto; border-radius: 12px; }
+  small { display: block; opacity: .75; margin: 8px 0; }
+</style>
+<main><h1>Мессенджеры</h1><div id="body" aria-live="polite">Проверяю подключения…</div></main>
+<script>
+const initData = new URLSearchParams(location.hash.slice(1)).get("tgWebAppData");
+function ready() {
+  if (window.TelegramWebviewProxy) window.TelegramWebviewProxy.postEvent("web_app_ready", "{}");
+  else if (window.external?.notify) window.external.notify(JSON.stringify({eventType:"web_app_ready",eventData:{}}));
+  else if (window.parent !== window) window.parent.postMessage(JSON.stringify({eventType:"web_app_ready",eventData:{}}), "*");
+}
+const names = {telegram:"Telegram", whatsapp:"WhatsApp", max:"MAX"};
+const paths = {
+  telegram: "Настройки → Устройства → Подключить устройство",
+  whatsapp: "Связанные устройства → Привязка устройства",
+  max: "Профиль → Устройства → Подключить устройство",
+};
+const body = document.querySelector("#body");
+let current, id, timer, version = 0;
+function element(tag, text, parent = body) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function button(title, action, style = "", parent = body) {
+  const node = element("button", title, parent);
+  node.className = style;
+  node.onclick = () => { node.disabled = true; action(); };
+}
+function reset() {
+  clearTimeout(timer);
+  body.replaceChildren();
+}
+function note(text) {
+  reset();
+  element("p", text);
+  button("К подключениям", list);
+}
+async function request(op, fields = {}) {
+  const turn = ++version;
+  clearTimeout(timer);
+  try {
+    const r = await fetch("/messengers", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({op, id, initData, ...fields})});
+    if (turn !== version) return;
+    if (r.status === 403) {
+      reset();
+      element("p", "Открой «Мессенджеры» заново из личного чата владельца в Telegram.");
+      return;
+    }
+    if (!r.ok) return note(r.status === 400 ? "Проверь введённые данные." : "Сеанс завершён. Открой подключение снова.");
+    const data = await r.json();
+    if (turn === version) return data;
+  } catch {
+    if (turn === version) note("Нет связи с сервером. Проверь подключение ещё раз.");
+  }
+}
+async function list() {
+  reset();
+  id = null;
+  const result = await request("list");
+  if (!result) return;
+  for (const item of result.items) {
+    const card = element("section","");
+    element("h2", names[item.channel], card);
+    element("p", item.account ? `Подключён · ${item.account}` : item.saved ? "Нет связи" : "Не подключён", card);
+    if (item.saved) {
+      element("small", item.inbox ? "Контакты, отправка и приём текста" : "Контакты и отправка", card);
+      button(item.inbox ? "Выключить приём" : "Включить приём", () => setup(item,"inbox"), "secondary", card);
+    }
+    button(item.saved ? "Сменить аккаунт" : "Подключить", () => setup(item,"start"), "", card);
+    if (item.saved) button("Отключить", () => setup(item,"disconnect"), "danger", card);
+  }
+  element("small", "Участники с доступом к ассистенту могут искать контакты и подтверждать отправку сообщений.");
+}
+function setup(item, op) {
+  current = item.channel;
+  reset();
+  element("h2", names[current] + (item.account ? ` · ${item.account}` : ""));
+  let inbox = item.inbox;
+  if (op === "disconnect") {
+    element("p", "Удалить локальную сессию? История в журнале сохранится. Заверши сеанс и в приложении мессенджера.");
+  } else {
+    if (op === "start") {
+      element("p", "Для привязки открой этот чат на компьютере и отсканируй QR-код телефоном. Код действует недолго.");
+      if (item.saved) element("p", "Текущий аккаунт будет заменён только после подтверждения нового.");
+      const label = element("label","");
+      const checkbox = element("input","",label);
+      checkbox.type = "checkbox";
+      checkbox.checked = inbox;
+      checkbox.onchange = () => { inbox = checkbox.checked; };
+      label.append(" Принимать личные текстовые сообщения");
+    } else inbox = !inbox;
+    element("small", "При включённом приёме новые тексты сохраняются в общем журнале и передаются в DeepSeek для разбора.");
+  }
+  const title = op === "start" ? "Продолжить" : op === "disconnect" ? "Отключить аккаунт" : inbox ? "Включить приём" : "Выключить приём";
+  button(title, () => next(op, {channel:current, inbox}), op === "disconnect" ? "danger" : "");
+  button("Назад", list, "secondary");
+}
+async function next(op, fields) {
+  if (op !== "status") {
+    reset();
+    element("p", op === "activate" ? "Проверяю новый аккаунт…" : "Подождите…");
+  }
+  const data = await request(op, fields);
+  if (!data) return;
+  id = data.id;
+  if (data.step === "connected") return note(`${names[current]} подключён. Можно вернуться в чат.`);
+  if (data.step === "disconnected" || data.step === "updated" || data.step === "cancelled") return list();
+  if (data.step === "failed") return note("Не удалось завершить вход. Проверь данные и начни подключение заново.");
+  const key = data.step + (data.image || "");
+  if (body.firstChild?.stepKey !== key) {
+    reset();
+    element("h2", names[current]).stepKey = key;
+    if (data.step === "app") {
+      element("p", "Для первого подключения создай приложение на my.telegram.org/apps и введи его данные здесь.");
+      const apiId = element("input","");
+      apiId.placeholder = "API ID"; apiId.inputMode = "numeric";
+      const apiHash = element("input","");
+      apiHash.placeholder = "API hash"; apiHash.type = "password";
+      button("Получить QR-код", () => next("app",{apiId:apiId.value.trim(), apiHash:apiHash.value.trim()}));
+    } else if (data.step === "qr") {
+      element("p", paths[current]);
+      const image = element("img","");
+      image.alt = "QR-код привязки устройства";
+      image.src = "data:image/png;base64," + data.image;
+      element("small", "Сканируй в приложении мессенджера на телефоне. Не пересылай код.");
+    } else if (data.step === "password") {
+      element("p", "Аккаунт защищён двухэтапной проверкой. Введи пароль в этом окне, не в чате.");
+      const password = element("input","");
+      password.type = "password"; password.autocomplete = "off";
+      button("Продолжить", () => next("password", { password:password.value }));
+    } else if (data.step === "confirm") {
+      element("p", `Вход выполнен. Подключить аккаунт ${data.account} к ассистенту?`);
+      button("Подключить аккаунт", () => next("activate"));
+    } else element("p", "Подключаюсь к мессенджеру…");
+    button("Отмена", () => next("cancel"), "secondary");
+  }
+  if (["waiting","qr"].includes(data.step)) timer = setTimeout(() => next("status"), 1500);
+}
+ready();
+list();
+</script>
+</html>

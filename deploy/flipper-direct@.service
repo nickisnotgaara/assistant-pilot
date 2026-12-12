@@ -1,0 +1,16 @@
+[Unit]
+Description=Flipper personal messenger (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/projects/assistant-pilot
+ExecStart=%h/projects/assistant-pilot/.pilot/direct/venv/bin/python scripts/messengers/client.py %i
+ExecStopPost=/usr/bin/rm -f %h/projects/assistant-pilot/.pilot/direct/%i/client.sock
+UMask=0077
+PrivateTmp=true
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

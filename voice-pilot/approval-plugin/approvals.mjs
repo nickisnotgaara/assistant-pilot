@@ -72,11 +72,12 @@ export class Approvals {
     `).all(owner, this.now());
   }
 
-  lastWazzupConnection(owner) {
+  // The Wazzup receiver belongs to the account, not to one person.
+  lastWazzupConnection() {
     return this.db.prepare(`
       SELECT id, started FROM pilot_approvals
-      WHERE owner = ? AND kind = 'wazzup.connect' AND status = 'done' ORDER BY started DESC LIMIT 1
-    `).get(owner);
+      WHERE kind = 'wazzup.connect' AND status = 'done' ORDER BY started DESC LIMIT 1
+    `).get();
   }
 
   async deliverNotice(key, send) {

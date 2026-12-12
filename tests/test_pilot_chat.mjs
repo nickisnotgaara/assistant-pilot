@@ -2,15 +2,16 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { pilotChat } from "../voice-pilot/approval-plugin/chat.mjs";
+import { openPairing } from "../voice-pilot/approval-plugin/messengers.mjs";
 
-function fixture(t, sendFailure = false, reads = {}, actions = {}) {
+function fixture(t, sendFailure = false, reads = {}, actions = {}, pair) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const sent = [];
   const executed = [];
   const replies = [];
   const chat = pilotChat({
-    db, owner: "11",
+    db, owner: "11", pair,
     actions: {
       ...actions,
       "singularity.create": {
@@ -36,6 +37,31 @@ function fixture(t, sendFailure = false, reads = {}, actions = {}) {
 }
 
 const task = { projectId: "P-test", title: "Ask for the quote", due: "2026-12-11T10:00:00+03:00" };
+
+test("account management only opens from the owner's private menu, never via a model action", async t => {
+  const messages = [];
+  const pair = () => openPairing("11", { PILOT_PAIRING_ORIGIN: "https://pilot.example.org", TELEGRAM_BOT_TOKEN: "test" },
+    async (_, { body }) => {
+      messages.push(JSON.parse(body));
+      return Response.json({ ok: true, result: { chat: { id: 11 } } });
+    });
+  const { chat, sent, callback } = fixture(t, false, {}, {}, pair);
+  await chat.read("menu");
+  const button = sent[0].buttons.flat().find(b => b.text === "Мессенджеры").callback_data;
+  await callback(button, { senderId: "22" });
+  await callback(button, { isGroup: true });
+  await callback(button, { auth: { isAuthorizedSender: false } });
+  await assert.rejects(chat.read("accounts"), /Unknown view/);
+  assert.equal(messages.length, 0);
+  await callback(button);
+  assert.equal(messages[0].chat_id, "11");
+  assert.equal(messages[0].reply_markup.inline_keyboard[0][0].web_app.url, "https://pilot.example.org/messengers");
+  const member = fixture(t);
+  await member.chat.read("menu");
+  assert.ok(!member.sent[0].buttons.flat().some(b => b.callback_data === button));
+  await member.callback(button);
+  assert.equal(messages.length, 1);
+});
 
 test("preview identifies exact task and only its owner button triggers the provider", async (t) => {
   const { chat, sent, executed, replies, callback } = fixture(t);

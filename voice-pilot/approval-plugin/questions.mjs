@@ -76,7 +76,7 @@ export function questionStore(db, now, catalog) {
       return;
     }
     const matches = list().filter(q => !q.agreementId && q.objectId === data.objectId &&
-      q.history.some(e => e.source === data.source && e.source.startsWith("wazzup:")));
+      q.history.some(e => e.source === data.source && /^(wazzup|direct):/.test(e.source)));
     const q = matches.length === 1 ? matches[0] : {
       id: keyOf("agreement", id), kind: "waiting", objectId: data.objectId, createdAt: at, version: 0, history: [],
     };

@@ -1,0 +1,14 @@
+[Unit]
+Description=Flipper Telegram Mini App for personal accounts
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/projects/assistant-pilot
+ExecStart=/usr/bin/bash scripts/start-pairing.sh
+Restart=on-failure
+RestartSec=10
+UMask=0077
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

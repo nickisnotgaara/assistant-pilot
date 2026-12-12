@@ -75,8 +75,13 @@ export const intents = {
     expectedStatusId: field("ID прежнего этапа", numberId), pipelineId, statusId,
   }],
   "amo.note": ["amoCRM: создать примечание", { leadId, text: untrustedText }],
-  "wazzup.send": ["Wazzup: отправить сообщение контрагенту", {
-    channelId: field("ID канала", id), chatType: field("Мессенджер", choice("telegram", "whatsapp", "max", "telegroup", "whatsgroup", "maxgroup")),
+  "messenger.send": ["Отправить с личного аккаунта", {
+    chatType: field("Мессенджер", choice("telegram", "whatsapp", "max")), channelId: field("Аккаунт", id),
+    chatId: field("ID получателя", id), text: untrustedText,
+    questionId: field("По вопросу", id, true), version: field("Версия", numberId, true),
+  }],
+  "wazzup.send": ["Wazzup: отправить сообщение в группу", {
+    channelId: field("ID канала", id), chatType: field("Мессенджер", choice("telegroup", "whatsgroup", "maxgroup")),
     chatId: field("ID чата получателя", id), text: untrustedText,
     questionId: field("По вопросу", id, true), version: field("Версия", numberId, true),
   }],
@@ -151,7 +156,7 @@ export function intent(kind, details, context = {}) {
   if (kind === "drive.move" && data.fromFolderId === data.toFolderId) throw Error("Folder did not change");
   if (data.payBy && data.state !== "committed") throw Error("Срок оплаты нужен только для неоплаченного расхода");
   if (kind === "digest.schedule") validateSchedule(data);
-  if (kind === "wazzup.send" && Boolean(data.questionId) !== Boolean(data.version)) throw Error("Нужны ID и версия вопроса");
+  if (["wazzup.send", "messenger.send"].includes(kind) && Boolean(data.questionId) !== Boolean(data.version)) throw Error("Нужны ID и версия вопроса");
   if (kind === "question.update" && ((data.operation === "snooze") !== Boolean(data.until) ||
       (data.operation === "assign") !== Boolean(data.objectId))) throw Error("Проверь дату отсрочки или объект");
   if (kind === "reminder.create" && Date.parse(data.due) <= Date.now()) throw Error("Reminder must be in the future");

@@ -1,5 +1,5 @@
 {$PILOT_WAZZUP_HOST} {
-	@inbox path /healthz /hooks/wazzup/*
+	@inbox path /healthz /hooks/wazzup/* /messengers
 	handle @inbox {
 		reverse_proxy 127.0.0.1:8788
 	}
