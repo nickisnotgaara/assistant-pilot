@@ -76,7 +76,8 @@ def transcribe(pcm: bytes) -> str:
     # Short Russian notes can be misclassified as another Slavic language.
     if info.language not in ("ru", "en") and info.language_probability < 0.5 and info.all_language_probs:
         scores = dict(info.all_language_probs)
-        language = "ru" if scores.get("ru", 0) > scores.get("en", 0) else "en"
+        slavic = sum(scores.get(code, 0) for code in ("ru", "uk", "be", "cs", "sk", "pl", "bg"))
+        language = "ru" if slavic >= scores.get("en", 0) else "en"
         segments, _ = model.transcribe(audio, language=language, task="transcribe", vad_filter=True)
     return " ".join(segment.text.strip() for segment in segments).strip()
 
