@@ -48,8 +48,8 @@ class TestPairing(unittest.IsolatedAsyncioTestCase):
             (folder / "identity").write_text("22222")
             return "22222"
 
-        self.enterContext(patch.multiple(pairing, ROOT=self.root, clients={"max": login},
-                                         service=service, account=account))
+        self.enterContext(patch.multiple(pairing, ROOT=self.root, PROFILES=self.root / "profiles",
+                                         clients={"max": login}, service=service, account=account))
         self.active = self.root / "max"
         self.active.mkdir()
         (self.active / "identity").write_text("11111")
@@ -94,6 +94,34 @@ class TestPairing(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.active / "inbox").exists())
         await self.call("disconnect", channel="max", inbox=False)
         self.assertFalse(self.active.exists())
+
+    def test_webapp_key_matches_telegram(self):
+        self.assertEqual(pairing.webapp_key("123456:TEST").hex(),
+                         "0287bd3b67791b4d3909dc5c3262000813ce519f88dad75499789b3ce38bcc08")
+
+    async def test_member_sessions_are_separate(self):
+        member = TestClient(TestServer(pairing.application("11", b"test", ["22"])))
+        await member.start_server()
+        self.addAsyncCleanup(member.close)
+
+        async def call(op, status=200, init=22, **details):
+            response = await member.post("/messengers", json={"initData": init_data(init), "op": op, **details})
+            self.assertEqual(response.status, status)
+            return await response.json() if status == 200 else None
+
+        member_root = self.root / "profiles/22/direct"
+        member_root.mkdir(parents=True)
+        self.assertEqual((await call("list"))["items"][0]["saved"], False)
+        job = (await call("start", channel="max", inbox=True))["id"]
+        await call("password", id=job, password="test")
+        self.assertEqual((await call("activate", id=job))["step"], "connected")
+        self.assertEqual((member_root / "max/identity").read_text(), "22222")
+        self.assertEqual((self.active / "identity").read_text(), "11111")
+        self.assertEqual(self.calls, [("22-max", ("stop",)), ("22-max", ("enable", "--now"))])
+        await call("disconnect", status=403, init=33, channel="max", inbox=False)
+        await call("disconnect", channel="max", inbox=False)
+        self.assertFalse((member_root / "max").exists())
+        self.assertTrue(self.active.exists())
 
     async def test_restore_previous_account(self):
         job = await self.login()

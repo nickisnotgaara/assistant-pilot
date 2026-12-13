@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 WorkingDirectory=%h/projects/assistant-pilot
 ExecStart=%h/projects/assistant-pilot/.pilot/direct/venv/bin/python scripts/messengers/client.py %i
+# Only the owner's instance is <channel>; a profile instance is <ID>-<channel> and keeps its socket until the next start.
 ExecStopPost=/usr/bin/rm -f %h/projects/assistant-pilot/.pilot/direct/%i/client.sock
 UMask=0077
 PrivateTmp=true

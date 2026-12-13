@@ -38,7 +38,10 @@ PLANS = {
     14: ("pilot_propose", MAIL),
     20: ("pilot_read", {"view": "object", "details": {"objectId": "lenina-12"}}),
     21: ("pilot_read", OBJECTS),
-    30: ("pilot_propose", REMINDER),
+    30: ("pilot_propose", {**REMINDER, "details": {**REMINDER["details"], "objectId": "client-only"}}),
+    32: ("pilot_read", OBJECTS),
+    33: ("pilot_read", {"view": "mailru"}),
+    34: ("pilot_read", OBJECTS),
 }
 
 
@@ -227,7 +230,13 @@ def test_gateway(state, server):
     base = json.loads((ROOT / "voice-pilot/openclaw.json").read_text())
     base["gateway"]["port"] = gateway_port
     base["channels"]["telegram"]["apiRoot"] = f"http://127.0.0.1:{server.server_port}"
-    base["channels"]["telegram"]["allowFrom"] = [str(OWNER), str(MEMBER_ID)]
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from pilot_profiles import configure_profiles
+    configure_profiles(base, state, str(OWNER), [str(MEMBER_ID)])
+    member = state / "profiles" / str(MEMBER_ID)
+    catalog = member / "workspace/objects.json"
+    assert json.loads(catalog.read_text()) == {"objects": []}
+    catalog.write_text(json.dumps({"objects": [{"id": "client-only", "name": "Client property"}]}))
     base["agents"]["defaults"]["model"]["primary"] = "localtest/test"
     base["models"] = {"providers": {"localtest": {
         "api": "openai-completions", "apiKey": "test", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
@@ -330,10 +339,26 @@ def test_gateway(state, server):
             Api.text(29, "Меню", MEMBER, MEMBER_CHAT)
             Api.wait(lambda m: "Что проверим" in m.get("text", ""), begin, chat=MEMBER_ID)
             assert all(n != 29 for n, _ in Api.plans) and not any(m["chat"]["id"] == OWNER for m in Api.messages[begin:])
+            begin = len(Api.messages)
+            Api.text(32, "List my properties", MEMBER, MEMBER_CHAT)
+            Api.wait(lambda m: "Done." in m.get("text", ""), begin, chat=MEMBER_ID)
+            reply = Api.tool_replies[-1]
+            assert "client-only" in reply and "lenina-12" not in reply and "Электрик" not in reply
+            mail_log = mail_script.with_suffix(".log")
+            logged = mail_log.read_bytes() if mail_log.exists() else b""
+            begin = len(Api.messages)
+            Api.text(33, "Read the inbox", MEMBER, MEMBER_CHAT)
+            Api.wait(lambda m: "Done." in m.get("text", ""), begin, chat=MEMBER_ID)
+            reply = Api.tool_replies[-1]
+            assert "Invoice" not in reply and "client-only" not in reply, reply
+            assert (mail_log.read_bytes() if mail_log.exists() else b"") == logged, "A member cannot read the owner's mail"
+            begin = len(Api.messages)
             Api.text(30, "Propose a reminder for the invoice", MEMBER, MEMBER_CHAT)
             card = Api.wait(lambda m: "pflip:approve:" in str(m.get("reply_markup")), begin, chat=MEMBER_ID)
             assert not any(m["chat"]["id"] == OWNER and m.get("reply_markup") for m in Api.messages[begin:])
-            with sqlite3.connect(db) as conn:
+            with sqlite3.connect(db) as owner_db:
+                assert not owner_db.execute("SELECT 1 FROM pilot_approvals WHERE owner=?", (str(MEMBER_ID),)).fetchone()
+            with sqlite3.connect(member / "approvals.sqlite") as conn:
                 count = lambda: conn.execute("SELECT count(*) FROM pilot_local_events").fetchone()[0]
                 before, messages = count(), len(Api.messages)
                 Api.click(card, "approve", "owner-on-member-card")
@@ -347,10 +372,15 @@ def test_gateway(state, server):
                 Api.click(card, "approve", "member-approve", MEMBER)
                 Api.wait(lambda m: "Выполнено" in m.get("text", ""), begin, chat=MEMBER_ID)
                 assert count() == before + 1
+            begin = len(Api.messages)
+            Api.text(34, "Show my portfolio again")
+            Api.wait(lambda m: "Done." in m.get("text", ""), begin, chat=OWNER)
+            reply = Api.tool_replies[-1]
+            assert "lenina-12" in reply and "client-only" not in reply, reply
             Api.text(31, "Меню", FOREIGN, FOREIGN_CHAT)
             time.sleep(2)
             assert not any(m["chat"]["id"] == FOREIGN_ID for m in Api.messages), "An account outside the allowlist gets nothing"
-            print("Second owner: own menu and own card; the first owner cannot press it; a stranger gets nothing.")
+            print("Member: own empty workspace, own card and no owner mail; the owner cannot press it; a stranger gets nothing.")
 
             if "--soak" in sys.argv:
                 checks = [

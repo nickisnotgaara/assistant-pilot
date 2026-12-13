@@ -19,6 +19,7 @@ class PilotLauncherTest(unittest.TestCase):
             scripts.mkdir(parents=True)
             script = scripts / "start-approval-pilot.sh"
             shutil.copyfile(ROOT / "scripts" / script.name, script)
+            shutil.copyfile(ROOT / "scripts" / "pilot_profiles.py", scripts / "pilot_profiles.py")
             source = root / "voice-pilot"
             shutil.copytree(ROOT / "voice-pilot", source)
             (root / ".env").write_text(

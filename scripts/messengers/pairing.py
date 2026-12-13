@@ -19,26 +19,33 @@ from aiohttp import web
 from client import clients
 
 ROOT = Path(__file__).resolve().parents[2] / ".pilot/direct"
+PROFILES = ROOT.parent / "profiles"
 PAGE = Path(__file__).with_name("pairing.html")
 
 
-def authorized(data, owner, key):
+def webapp_key(token):
+    return hmac.new(token.encode(), b"WebAppData", hashlib.sha256).digest()
+
+
+def authorized(data, users, key):
     if not isinstance(data, str):
-        return False
+        return None
     try:
         fields = dict(parse_qsl(data, strict_parsing=True, max_num_fields=32))
         signature = fields.pop("hash")
         message = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
         expected = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
-        return (hmac.compare_digest(expected, signature)
-                and -30 <= time.time() - int(fields["auth_date"]) <= 600
-                and str(json.loads(fields["user"])["id"]) == owner)
+        uid = str(json.loads(fields["user"])["id"])
+        if (hmac.compare_digest(expected, signature)
+                and -30 <= time.time() - int(fields["auth_date"]) <= 600 and uid in users):
+            return uid
     except (ValueError, KeyError, TypeError):
-        return False
+        pass
+    return None
 
 
-async def service(channel, *args):
-    proc = await asyncio.create_subprocess_exec("systemctl", "--user", *args, f"flipper-direct@{channel}.service",
+async def service(unit, *args):
+    proc = await asyncio.create_subprocess_exec("systemctl", "--user", *args, f"flipper-direct@{unit}.service",
                                                 stdout=asyncio.subprocess.DEVNULL)
     if await proc.wait():
         raise RuntimeError("systemd")
@@ -63,11 +70,13 @@ def masked(value):
 
 
 class Pairing:
-    def __init__(self, channel, inbox):
+    def __init__(self, channel, inbox, root, unit):
         self.channel = channel
         self.inbox = inbox
+        self.root = root
+        self.unit = unit
         self.id = secrets.token_hex(16)
-        self.folder = Path(tempfile.mkdtemp(prefix=".pair-", dir=ROOT))
+        self.folder = Path(tempfile.mkdtemp(prefix=".pair-", dir=root))
         self.state = {"step": "waiting"}
         self.answer = None
         self.task = asyncio.create_task(self.run())
@@ -95,8 +104,8 @@ class Pairing:
         try:
             async with asyncio.timeout(300):
                 if self.channel == "telegram":
-                    settings = ROOT / "telegram-app.json"
-                    previous = ROOT / "telegram/app.json"
+                    settings = self.root / "telegram-app.json"
+                    previous = self.root / "telegram/app.json"
                     if not settings.exists() and previous.exists():
                         shutil.copyfile(previous, settings)
                     if settings.exists():
@@ -107,7 +116,7 @@ class Pairing:
                 if not self.identity:
                     raise RuntimeError("Account did not identify itself")
                 if self.channel == "telegram":
-                    shutil.copyfile(self.folder / "app.json", ROOT / "telegram-app.json")
+                    shutil.copyfile(self.folder / "app.json", self.root / "telegram-app.json")
                 self.state = {"step": "confirm", "account": masked(self.identity)}
                 await asyncio.Future()
         except Exception as error:
@@ -123,32 +132,37 @@ class Pairing:
     async def activate(self):
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
-        target = ROOT / self.channel
-        old = ROOT / f".previous-{self.channel}"
+        target = self.root / self.channel
+        old = self.root / f".previous-{self.channel}"
         if self.inbox:
             (self.folder / "inbox").touch()
-        await service(self.channel, "stop")
+        await service(self.unit, "stop")
         if target.exists():
             target.rename(old)
         try:
             self.folder.rename(target)
-            await service(self.channel, "enable", "--now")
+            await service(self.unit, "enable", "--now")
             async with asyncio.timeout(45):
                 while await account(target) != self.identity:
                     await asyncio.sleep(0.5)
         except Exception:
-            await service(self.channel, "disable", "--now")
+            await service(self.unit, "disable", "--now")
             if target.exists():
                 target.rename(self.folder)
             if old.exists():
                 old.rename(target)
-                await service(self.channel, "enable", "--now")
+                await service(self.unit, "enable", "--now")
             raise
         shutil.rmtree(old, ignore_errors=True)
 
 
-def application(owner, key):
-    job = None
+def application(owner, key, members=()):
+    users = {owner: ROOT, **{uid: PROFILES / uid / "direct" for uid in members}}
+
+    def unit(uid, channel):
+        return channel if uid == owner else f"{uid}-{channel}"
+
+    jobs = {}
     lock = asyncio.Lock()
     app = web.Application(client_max_size=16 * 1024)
     headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
@@ -158,13 +172,14 @@ def application(owner, key):
     async def page(request):
         return web.Response(text=PAGE.read_text(), content_type="text/html", headers=headers)
 
-    async def handle(data):
-        nonlocal job
+    async def handle(data, uid):
+        root = users[uid]
+        job = jobs.get(uid)
         op = data.get("op")
         if op == "list":
             rows = []
             for channel in clients:
-                folder = ROOT / channel
+                folder = root / channel
                 identity = await account(folder)
                 rows.append({"channel": channel, "account": masked(identity), "saved": folder.exists(),
                              "inbox": (folder / "inbox").exists()})
@@ -174,11 +189,10 @@ def application(owner, key):
             if channel not in clients or not isinstance(data.get("inbox"), bool):
                 raise web.HTTPBadRequest()
             if job:
-                await job.cancel()
-                job = None
-            folder = ROOT / channel
+                await jobs.pop(uid).cancel()
+            folder = root / channel
             if op == "disconnect":
-                await service(channel, "disable", "--now")
+                await service(unit(uid, channel), "disable", "--now")
                 if folder.exists():
                     shutil.rmtree(folder)
                 return {"step": "disconnected"}
@@ -191,19 +205,17 @@ def application(owner, key):
                 else:
                     marker.unlink(missing_ok=True)
                 return {"step": "updated"}
-            job = Pairing(channel, data["inbox"])
+            job = jobs[uid] = Pairing(channel, data["inbox"], root, unit(uid, channel))
         elif not job or data.get("id") != job.id:
             raise web.HTTPConflict()
         elif op == "cancel":
-            await job.cancel()
-            job = None
+            await jobs.pop(uid).cancel()
             return {"step": "cancelled"}
         elif op == "activate" and job.state["step"] == "confirm":
             try:
                 await job.activate()
             finally:
-                await job.cancel()
-                job = None
+                await jobs.pop(uid).cancel()
             return {"step": "connected"}
         elif op in ("password", "app") and job.answer and not job.answer.done() and job.state["step"] == op:
             if op == "app":
@@ -227,18 +239,21 @@ def application(owner, key):
             data = await request.json()
         except ValueError:
             raise web.HTTPBadRequest()
-        if not isinstance(data, dict) or not authorized(data.pop("initData", ""), owner, key):
+        if not isinstance(data, dict):
+            raise web.HTTPForbidden()
+        uid = authorized(data.pop("initData", ""), users, key)
+        if uid is None:
             raise web.HTTPForbidden()
         async with lock:
             try:
-                return web.json_response(await handle(data), headers=headers)
+                return web.json_response(await handle(data, uid), headers=headers)
             except web.HTTPException:
                 raise
             except Exception:
                 return web.json_response({"step": "failed"}, headers=headers)
 
     async def close(app):
-        if job:
+        for job in jobs.values():
             await job.cancel()
 
     app.on_cleanup.append(close)
@@ -250,8 +265,15 @@ def application(owner, key):
 if __name__ == "__main__":
     os.umask(0o077)
     token = os.environ.pop("TELEGRAM_BOT_TOKEN")
-    key = hmac.digest(b"WebAppData", token.encode(), "sha256")
+    key = webapp_key(token)
     del token
-    for folder in ROOT.glob(".pair-*"):
-        shutil.rmtree(folder, ignore_errors=True)
-    web.run_app(application(os.environ["PILOT_VOICE_TELEGRAM_ID"], key), host="127.0.0.1", port=8790, access_log=None)
+    owner = os.environ["PILOT_VOICE_TELEGRAM_ID"]
+    members = [uid for uid in os.environ.get("PILOT_VOICE_TELEGRAM_MEMBERS", "").split(",") if uid]
+    ids = [owner, *members]
+    if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[1-9][0-9]+", uid) for uid in ids):
+        raise SystemExit("Telegram IDs must be distinct and numeric")
+    for root in {ROOT, *(PROFILES / uid / "direct" for uid in members)}:
+        root.mkdir(parents=True, exist_ok=True)
+        for folder in root.glob(".pair-*"):
+            shutil.rmtree(folder, ignore_errors=True)
+    web.run_app(application(owner, key, members), host="127.0.0.1", port=8790, access_log=None)

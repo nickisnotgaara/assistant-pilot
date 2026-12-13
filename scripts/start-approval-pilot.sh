@@ -102,8 +102,9 @@ def merge(base, override):
 
 merge(config, approval)
 members = [m for m in os.environ.get("PILOT_VOICE_TELEGRAM_MEMBERS", "").split(",") if m]
-config["channels"]["telegram"]["allowFrom"] = list(dict.fromkeys(
-    [*config["channels"]["telegram"]["allowFrom"], *members]))
+sys.path.insert(0, str(source.parent / "scripts"))
+from pilot_profiles import configure_profiles
+configure_profiles(config, target.parent, os.environ["PILOT_VOICE_TELEGRAM_ID"], members)
 config["plugins"]["load"]["paths"].append("${PILOT_DEEPSEEK_PROVIDER}")
 target.write_text(json.dumps(config, indent=2) + "\n")
 PY

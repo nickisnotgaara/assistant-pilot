@@ -242,10 +242,14 @@ clients = {"telegram": telegram, "whatsapp": whatsapp, "max": max_client}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("channel", choices=clients)
+    parser.add_argument("target", help="channel, or <Telegram ID>-<channel> for a separate profile")
     parser.add_argument("--login", action="store_true")
     args = parser.parse_args()
+    uid, _, channel = args.target.partition("-")
+    if channel not in clients or (uid and not uid.isdigit()):
+        parser.error("use <channel> or <Telegram ID>-<channel>")
     os.umask(0o077)
-    folder = Path(__file__).resolve().parents[2] / ".pilot/direct" / args.channel
+    state = Path(__file__).resolve().parents[2] / ".pilot"
+    folder = state / "profiles" / uid / "direct" / channel if uid else state / "direct" / channel
     folder.mkdir(parents=True, exist_ok=True)
     asyncio.run(clients[args.channel](folder, args.login))
