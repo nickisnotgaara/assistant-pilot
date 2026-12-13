@@ -104,7 +104,8 @@ merge(config, approval)
 members = [m for m in os.environ.get("PILOT_VOICE_TELEGRAM_MEMBERS", "").split(",") if m]
 sys.path.insert(0, str(source.parent / "scripts"))
 from pilot_profiles import configure_profiles
-configure_profiles(config, target.parent, os.environ["PILOT_VOICE_TELEGRAM_ID"], members)
+owner_access = os.environ.get("PILOT_VOICE_TELEGRAM_OWNER_ACCESS", "1").strip() != "0"
+configure_profiles(config, target.parent, os.environ["PILOT_VOICE_TELEGRAM_ID"], members, owner_access=owner_access)
 origin = os.environ.get("PILOT_PUBLIC_ORIGIN", "").strip()
 if not origin:
     path = target.parent / "control" / "origin"

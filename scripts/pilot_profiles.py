@@ -4,10 +4,10 @@ import re
 import shutil
 
 
-def configure_profiles(config, state, owner, members):
+def configure_profiles(config, state, owner, members, owner_access=True):
     if not members:
         return
-    ids = [owner, *members]
+    ids = ([owner] if owner_access else []) + members
     if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[1-9][0-9]+", uid) for uid in ids):
         raise ValueError("Telegram IDs must be distinct and numeric")
     config["channels"]["telegram"]["allowFrom"] = ids
