@@ -9,6 +9,7 @@
     "defaults": {
       "workspace": "${PILOT_VOICE_WORKSPACE}",
       "userTimezone": "Europe/Moscow",
+      "thinkingDefault": "medium",
       "model": { "primary": "deepseek/deepseek-flash" }
     }
   },
