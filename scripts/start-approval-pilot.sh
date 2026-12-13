@@ -105,6 +105,14 @@ members = [m for m in os.environ.get("PILOT_VOICE_TELEGRAM_MEMBERS", "").split("
 sys.path.insert(0, str(source.parent / "scripts"))
 from pilot_profiles import configure_profiles
 configure_profiles(config, target.parent, os.environ["PILOT_VOICE_TELEGRAM_ID"], members)
+origin = os.environ.get("PILOT_PUBLIC_ORIGIN", "").strip()
+if not origin:
+    path = target.parent / "control" / "origin"
+    origin = path.read_text().strip() if path.is_file() else ""
+if origin.startswith("https://"):
+    config["gateway"]["publicOrigin"] = origin
+    config["gateway"].setdefault("controlUi", {})["allowedOrigins"] = [origin]
+    config["gateway"]["trustedProxies"] = ["127.0.0.1", "::1"]
 config["plugins"]["load"]["paths"].append("${PILOT_DEEPSEEK_PROVIDER}")
 target.write_text(json.dumps(config, indent=2) + "\n")
 PY

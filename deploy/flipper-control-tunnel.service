@@ -1,0 +1,15 @@
+[Unit]
+Description=Public HTTPS tunnel for the OpenClaw Control UI
+After=flipper-pilot.service network-online.target
+Wants=flipper-pilot.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/projects/assistant-pilot
+ExecStart=/usr/bin/bash scripts/control-tunnel.sh
+Restart=always
+RestartSec=20
+UMask=0077
+
+[Install]
+WantedBy=default.target

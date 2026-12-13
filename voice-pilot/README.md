@@ -204,6 +204,15 @@ bash scripts/connect-messenger.sh max --inbox
 Если указан `PILOT_ARCHIVE_WORKSPACE`, сводка по запросу отдельно показывает старые
 договорённости. Для переписки из прежнего профиля укажи `archive:true` и период в `inbox`.
 
+## Публичный Control UI
+
+`flipper-control-tunnel.service` поднимает HTTPS-туннель к Control UI и пишет адрес в
+`.pilot/control/origin`. При запуске скрипт добавляет этот адрес в `gateway.publicOrigin`,
+`gateway.controlUi.allowedOrigins` и доверяет loopback-прокси Cloudflare через
+`gateway.trustedProxies`. Для постоянного адреса задай `PILOT_PUBLIC_ORIGIN` в `.env`;
+адрес быстрого туннеля меняется после его перезапуска. Вход — по токену из
+`.pilot/gateway.token`.
+
 ## Проверка в чате
 
 1. Скажи: «Что сейчас по Ленина?» Бот показывает расшифровку и сведения из карточки.
