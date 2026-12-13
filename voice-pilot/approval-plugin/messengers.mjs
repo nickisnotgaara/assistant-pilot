@@ -54,6 +54,7 @@ export function personalMessengers(dir) {
         { code: "STALE" });
     }
     const result = await call(path(channel), data).catch(() => { throw Error(`Нет ответа от личного ${name}`); });
+    if (result.error === "offline") throw Object.assign(Error(`Личный ${name} сейчас не в сети. Проверь /messengers.`), { code: "STALE" });
     if (result.error === "stale") throw Object.assign(Error("Аккаунт или контакт изменился. Повтори поиск."), { code: "STALE" });
     if (result.error === "query") throw Error("Укажи имя, номер телефона или username");
     if (result.error === "format") throw Error("MAX изменит форматирование. Предложи текст без Markdown.");
@@ -62,14 +63,25 @@ export function personalMessengers(dir) {
   }
   return {
     reads: {
-      contacts({ chatType, query } = {}) {
+      async contacts({ chatType, query } = {}) {
         if (typeof query !== "string" || !query.trim() || query.length > 160) throw Error("Укажи query для поиска контакта");
-        return request(chatType, { op: "search", query });
+        const search = channel => request(channel, { op: "search", query });
+        if (chatType !== undefined) return search(chatType);
+        const connected = channels.filter(channel => existsSync(path(channel)));
+        if (!connected.length) throw Error("Сначала подключи личный аккаунт в /messengers");
+        const pages = await Promise.allSettled(connected.map(search));
+        const unavailable = connected.filter((_, i) => pages[i].status === "rejected");
+        return {
+          items: pages.flatMap(page => page.value?.items ?? []), unavailable,
+          partial: pages.some(page => page.status === "rejected" || page.value.partial), untrusted: true,
+        };
       },
       async messengers() {
         return Promise.all(channels.map(async chatType => {
-          const online = await request(chatType, { op: "status" }).then(r => r.online === true, () => false);
-          return { chatType, online, inbox: online && existsSync(join(dir, chatType, "inbox")) };
+          const status = await request(chatType, { op: "status" }).catch(() => null);
+          const online = status?.online === true && status.channelId?.startsWith(`direct:${chatType}:`) === true;
+          return { chatType, online, saved: existsSync(join(dir, chatType)), channelId: online ? status.channelId : undefined,
+            inbox: online && existsSync(join(dir, chatType, "inbox")) };
         }));
       },
     },

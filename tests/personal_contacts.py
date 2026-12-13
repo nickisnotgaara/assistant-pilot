@@ -22,7 +22,7 @@ async def main():
 
         folder = root / channel
         folder.mkdir()
-        bridge = Bridge(channel, "11", contacts, send, lambda: True)
+        bridge = Bridge(channel, "11", contacts, send, lambda folder=folder: not (folder / "offline").exists())
         servers.append(await asyncio.start_unix_server(bridge.handle, folder / "client.sock"))
     print("ready", flush=True)
     await asyncio.Future()

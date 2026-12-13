@@ -110,8 +110,9 @@ class Pairing:
                     shutil.copyfile(self.folder / "app.json", ROOT / "telegram-app.json")
                 self.state = {"step": "confirm", "account": masked(self.identity)}
                 await asyncio.Future()
-        except Exception:
-            self.state = {"step": "failed"}
+        except Exception as error:
+            expired = isinstance(error, TimeoutError) or str(error) == "QR authentication expired"
+            self.state = {"step": "failed", "reason": "expired" if expired else "login"}
             shutil.rmtree(self.folder, ignore_errors=True)
 
     async def cancel(self):

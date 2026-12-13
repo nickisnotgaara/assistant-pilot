@@ -93,6 +93,33 @@ test("Telegram never substitutes another channel, old texts or archived unanswer
   assert.doesNotMatch(JSON.stringify(await reads.digest()), /November archive/);
 });
 
+test("current inbox, property and unanswered list follow account changes; archive is explicit", async t => {
+  const f = fixture(t);
+  const row = (channel_id, id, sender, chat_id = "607") => JSON.stringify({
+    id, channel_id, chat_type: "telegram", sender, chat_id, text: "Смета",
+    is_out: false, date: "2026-12-10T11:00:00Z",
+  });
+  const first = "direct:telegram:11", second = "direct:telegram:22";
+  const current = row(second, "same-id", "Анна Иванова");
+  f.write("ledger/inbox.jsonl", [row("previous", "a", "Старый"), row(first, "same-id", "Пётр"),
+    current, current, row(second, "b", "Олег", "123")].join("\n"));
+  let account = first;
+  const { reads } = overview(f.open().reads, {
+    messengers: async () => [{ chatType: "telegram", online: !!account, inbox: !!account, channelId: account }],
+  }, undefined, () => NOW);
+  const inbox = details => reads.inbox({ chatType: "telegram", ...details }).then(x => x.items.map(m => m.sender));
+  assert.deepEqual(await inbox(), ["Пётр"]);
+  account = second;
+  assert.deepEqual(await inbox({ query: "иванова анна", limit: 1 }), ["Анна Иванова"]);
+  assert.deepEqual(await inbox({ chatId: "607" }), ["Анна Иванова"]);
+  assert.deepEqual(await inbox({ channelId: first }), []);
+  assert.deepEqual((await reads.digest()).unanswered.map(m => m.sender).sort(), ["Анна Иванова", "Олег"]);
+  assert.deepEqual((await reads.object({ objectId: "alpha" })).inbox.map(m => m.sender), ["Анна Иванова"]);
+  account = undefined;
+  assert.deepEqual(await inbox(), []);
+  assert.equal((await inbox({ archive: true })).length, 4);
+});
+
 test("only executed approvals produce object rows; replay survives reopening the database", (t) => {
   const f = fixture(t);
   const expense = { objectId: "alpha", amountKopecks: 4500012, category: "tile", state: "paid", date: "2026-12-10", comment: "Receipt" };

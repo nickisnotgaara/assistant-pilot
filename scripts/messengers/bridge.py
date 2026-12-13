@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 def normalize(value):
     value = unicodedata.normalize("NFKC", value).casefold().replace("ё", "е")
     if re.fullmatch(r"[\d ()+-]+", value):
-        return re.sub(r"\D", "", value)
+        number = re.sub(r"\D", "", value)
+        return "7" + number[1:] if number.startswith("89") and len(number) == 11 else number
     return " ".join(re.findall(r"\w+", value))
 
 
@@ -31,7 +32,8 @@ class Contact:
         keys = [normalize(s) for s in (self.name, *self.aliases, self.username, self.phone) if s]
         if query in keys:
             return 0
-        if any(query in key for key in keys):
+        words = query.split()
+        if any(query in key or (len(words) > 1 and all(word in key.split() for word in words)) for key in keys):
             return 1
         return 2
 
@@ -51,6 +53,8 @@ class Bridge:
             return {"error": "offline"}
         if op == "status":
             return {"online": True, "channelId": self.channel_id}
+        if op != "search" and request.get("channelId") != self.channel_id:
+            return {"error": "stale"}
         people = {person.id: person for person in await self.contacts()}
         route = {"channelId": self.channel_id, "chatType": self.channel}
         if op == "search":
@@ -62,7 +66,7 @@ class Bridge:
             return {"items": [{**route, "chatId": p.id, "label": p.label(), "exact": score == 0}
                               for score, p in matches[:15]], "partial": len(matches) > 15, "untrusted": True}
         person = people.get(request["chatId"])
-        if not person or request["channelId"] != self.channel_id:
+        if not person:
             return {"error": "stale"}
         if self.plain_text and not self.plain_text(request["text"]):
             return {"error": "format"}
@@ -70,6 +74,8 @@ class Bridge:
             return {"label": person.label()}
         if op != "send" or request["snapshot"] != person.label():
             return {"error": "stale"}
+        if not self.online():
+            return {"error": "offline"}
         message_id = await self.send(person.target, request["text"])
         if not message_id:
             return {"error": "uncertain"}

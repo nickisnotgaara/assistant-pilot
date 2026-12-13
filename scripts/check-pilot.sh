@@ -25,6 +25,10 @@ node tests/check-capabilities.mjs || failed=1
 suite "Подтверждения, реестр, сервисы" node --test tests/test_approvals.mjs tests/test_pilot_chat.mjs \
     tests/test_pilot_notices.mjs tests/test_local_actions.mjs tests/test_remote_actions.mjs tests/test_questions.mjs
 suite "Почта и распознавание" python3 -m unittest discover -s tests -p 'test_*.py'
+if [[ -x .pilot/direct/venv/bin/python ]]; then
+    suite "Подключение аккаунтов" .pilot/direct/venv/bin/python tests/pairing_flow.py
+    suite "Telegram, WhatsApp, MAX: приём и отправка" .pilot/direct/venv/bin/python tests/direct_clients.py
+fi
 suite "Профиль без плагина: только чтение" python3 tests/voice_readonly.py
 suite "Сквозной сценарий: Telegram, голос, Mail.ru" python3 tests/voice_approval_e2e.py
 

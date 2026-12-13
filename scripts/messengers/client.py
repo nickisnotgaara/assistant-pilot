@@ -84,9 +84,16 @@ async def whatsapp(folder, login, pairing=None):
     ready = asyncio.Event()
     bridge = None
 
-    @client.event(OfflineSyncCompletedEv if login else ConnectedEv)
+    @client.event(ConnectedEv)
     def connected(_, event):
         loop.call_soon_threadsafe(ready.set)
+
+    if login:
+        synced = asyncio.Event()
+
+        @client.event(OfflineSyncCompletedEv)
+        def sync_completed(_, event):
+            loop.call_soon_threadsafe(synced.set)
 
     if pairing:
         @client.event.qr
@@ -106,20 +113,25 @@ async def whatsapp(folder, login, pairing=None):
         if jid.Server == "s.whatsapp.net" and jid.User.isdigit():
             return jid
 
-    async def contacts():
+    def read_contacts():
         result = []
         for entry in client.contact.get_all_contacts():
             info = entry.Info
-            name = info.FullName or info.FirstName or info.BusinessName
-            if not name:
-                continue
             jid = phone_id(entry.JID)
             if jid:
+                name = info.FullName or info.FirstName or info.BusinessName or info.PushName or jid.User
                 result.append(Contact(jid.User, name, jid, phone=jid.User))
         return result
 
+    async def contacts():
+        return await asyncio.to_thread(read_contacts)
+
     async def send(jid, text):
         response = await asyncio.to_thread(client.send_message, jid, text)
+        if response.Chat.User:
+            recipient = phone_id(response.Chat)
+            if not recipient or recipient.User != jid.User:
+                return None
         return response.ID
 
     @client.event(MessageEv)
@@ -139,9 +151,17 @@ async def whatsapp(folder, login, pairing=None):
         await asyncio.wait([connection, wait], return_when=asyncio.FIRST_COMPLETED, timeout=180)
         if connection.done():
             await connection
-        if not ready.is_set() or not client.is_logged_in:
+        if login and ready.is_set() and not synced.is_set():
+            try:
+                await asyncio.wait_for(synced.wait(), 15)
+            except TimeoutError:
+                if not client.is_connected or not client.is_logged_in:
+                    raise
+        if not ready.is_set() or not client.is_logged_in or not client.is_connected:
             raise RuntimeError("Проверь привязку устройства WhatsApp")
         account = client.get_me().JID.User
+        if not account:
+            raise RuntimeError("WhatsApp не подтвердил аккаунт")
         if login:
             return account
         bridge = Bridge("whatsapp", account, contacts, send, lambda: client.is_connected and client.is_logged_in)
@@ -183,8 +203,8 @@ async def max_client(folder, login, pairing=None):
             people = []
             for user in users.values():
                 labels = list(filter(None, names(user)))
-                if user.id != me and labels:
-                    people.append(Contact(str(user.id), labels[0], client.get_chat_id(me, user.id),
+                if user.id != me and (labels or user.phone):
+                    people.append(Contact(str(user.id), labels[0] if labels else str(user.phone), client.get_chat_id(me, user.id),
                                           tuple(labels[1:]), str(user.phone or "")))
             return people
 

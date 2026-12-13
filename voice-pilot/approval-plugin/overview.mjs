@@ -21,13 +21,14 @@ async function collect(requests) {
 
 const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Moscow" });
 export function overview(local, remote, archiveDir, now = Date.now) {
+  const accountsOf = rows => rows && new Set(rows.filter(m => m.online && m.channelId).map(m => m.channelId));
   async function inbox(details) {
     const scope = inboxQuery(details, now());
     const { chatType, direction, from, to, archive, limit } = scope;
     const messengers = await remote.messengers?.();
-    const direct = messengers?.some(m => m.chatType === chatType && m.inbox);
+    const direct = messengers?.some(m => (!chatType || m.chatType === chatType) && m.inbox);
     const { sources, unavailable, partial } = await collect({
-      journal: () => local.inbox({ ...scope, limit: limit + 1 }),
+      journal: () => local.inbox({ ...scope, accounts: accountsOf(messengers), limit: limit + 1 }),
     });
     const messages = sources.journal ?? [];
     if (messages.length > limit) partial.push("journal");
@@ -36,7 +37,8 @@ export function overview(local, remote, archiveDir, now = Date.now) {
       historical: archive, historyComplete: false, unavailable, partial,
       messengers, direct,
       items: messages.slice(0, limit),
-      coverage: "Тексты из журнала, включая историю до подключения аккаунтов. Пустая выборка не доказывает отсутствие сообщений.",
+      coverage: archive ? "Архив журнала, включая прошлые подключения." :
+        "Журнал текущих подключений. Если inbox=false, новые тексты не поступают. Пустая выборка не доказывает отсутствие сообщений.",
     };
   }
 
@@ -91,14 +93,14 @@ export function overview(local, remote, archiveDir, now = Date.now) {
         };
       },
       async digest({ period = "morning" } = {}) {
-        const extra = await supplement(period);
+        const [extra, messengers] = await Promise.all([supplement(period), remote.messengers?.()]);
         return {
-          ...local.digest({ period }), ...extra, coverage: { unanswered: "Только по журналу, через 4 часа. Полнота неизвестна. Для сообщений используй inbox." },
+          ...local.digest({ period, accounts: accountsOf(messengers) }), ...extra, messengers, coverage: { unanswered: "Только по журналу, через 4 часа. Полнота неизвестна. Для сообщений используй inbox." },
           archive: archivedDigest(archiveDir, now()),
         };
       },
       async object({ objectId }) {
-        const card = local.object({ objectId });
+        const card = local.object({ objectId, accounts: accountsOf(await remote.messengers?.()) });
         if (!card) throw Error("Уточни объект по списку objects");
         if (card.object.demo) return card;
         const query = card.object.address || card.object.name;

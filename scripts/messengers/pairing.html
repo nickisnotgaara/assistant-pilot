@@ -35,7 +35,7 @@ const paths = {
   max: "Профиль → Устройства → Подключить устройство",
 };
 const body = document.querySelector("#body");
-let current, id, timer, version = 0;
+let current, id, timer, options, version = 0;
 function element(tag, text, parent = body) {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -61,6 +61,7 @@ async function request(op, fields = {}) {
   clearTimeout(timer);
   try {
     const r = await fetch("/messengers", {method:"POST", headers:{"Content-Type":"application/json"},
+      signal: AbortSignal.timeout(op === "activate" ? 75000 : 15000),
       body:JSON.stringify({op, id, initData, ...fields})});
     if (turn !== version) return;
     if (r.status === 403) {
@@ -72,7 +73,13 @@ async function request(op, fields = {}) {
     const data = await r.json();
     if (turn === version) return data;
   } catch {
-    if (turn === version) note("Нет связи с сервером. Проверь подключение ещё раз.");
+    if (turn !== version) return;
+    if (op === "status") {
+      reset();
+      element("p", "Связь прервалась. Восстанавливаю подключение…");
+      button("Отмена", () => next("cancel"), "secondary");
+      timer = setTimeout(() => next("status"), 2500);
+    } else note("Нет связи с сервером. Проверь состояние аккаунта перед повтором.");
   }
 }
 async function list() {
@@ -80,6 +87,7 @@ async function list() {
   id = null;
   const result = await request("list");
   if (!result) return;
+  if (!result.items) return note("Не удалось проверить аккаунты. Попробуй ещё раз.");
   for (const item of result.items) {
     const card = element("section","");
     element("h2", names[item.channel], card);
@@ -118,6 +126,7 @@ function setup(item, op) {
   button("Назад", list, "secondary");
 }
 async function next(op, fields) {
+  if (op === "start") options = fields;
   if (op !== "status") {
     reset();
     element("p", op === "activate" ? "Проверяю новый аккаунт…" : "Подождите…");
@@ -127,7 +136,14 @@ async function next(op, fields) {
   id = data.id;
   if (data.step === "connected") return note(`${names[current]} подключён. Можно вернуться в чат.`);
   if (data.step === "disconnected" || data.step === "updated" || data.step === "cancelled") return list();
-  if (data.step === "failed") return note("Не удалось завершить вход. Проверь данные и начни подключение заново.");
+  if (data.step === "failed") {
+    reset();
+    element("p", data.reason === "expired" ? "Время входа истекло. Начни заново, чтобы получить новый код." :
+      "Не удалось завершить вход. Проверь данные и подключение.");
+    button("Повторить вход", () => next("start", options));
+    button("К подключениям", list, "secondary");
+    return;
+  }
   const key = data.step + (data.image || "");
   if (body.firstChild?.stepKey !== key) {
     reset();
@@ -145,6 +161,7 @@ async function next(op, fields) {
       image.alt = "QR-код привязки устройства";
       image.src = "data:image/png;base64," + data.image;
       element("small", "Сканируй в приложении мессенджера на телефоне. Не пересылай код.");
+      button("Новый QR-код", () => next("start", options), "secondary");
     } else if (data.step === "password") {
       element("p", "Аккаунт защищён двухэтапной проверкой. Введи пароль в этом окне, не в чате.");
       const password = element("input","");

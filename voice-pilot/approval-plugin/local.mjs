@@ -94,8 +94,8 @@ function chatKey(type, id) {
 }
 
 export function inboxQuery({ chatType, chatId, channelId, days = 7, start, end, direction = "incoming", limit = 10,
-  archive = false, ...unknown } = {}, at = Date.now()) {
-  if (Object.keys(unknown).length) throw Error("Используй фильтры chatType, chatId, channelId, days, start, end, direction, limit, archive");
+  archive = false, query, ...unknown } = {}, at = Date.now()) {
+  if (Object.keys(unknown).length) throw Error("Используй фильтры chatType, chatId, channelId, query, days, start, end, direction, limit, archive");
   if (chatType !== undefined) {
     const key = requireText(chatType, "chatType").trim().toLowerCase();
     chatType = channels.get(key) ?? key;
@@ -103,6 +103,8 @@ export function inboxQuery({ chatType, chatId, channelId, days = 7, start, end, 
       throw Error("Уточни канал: Telegram, WhatsApp или MAX");
     }
   }
+  if (query !== undefined && (requireText(query, "query").length > 160 || !nameTokens(query).length))
+    throw Error("Укажи имя или номер собеседника");
   if (chatId !== undefined) requireText(chatId, "chatId");
   if (channelId !== undefined) requireText(channelId, "channelId");
   if (!["incoming", "outgoing", "both"].includes(direction) || typeof archive !== "boolean" ||
@@ -112,7 +114,13 @@ export function inboxQuery({ chatType, chatId, channelId, days = 7, start, end, 
   const to = end === undefined ? at : Math.min(at, instant(end));
   const from = start === undefined ? to - days * DAY_MS : instant(start);
   if (!(from < to && to - from <= 366 * DAY_MS)) throw Error("Уточни границы периода с часовым поясом");
-  return { chatType, chatId, channelId, from, to, direction, limit: Math.min(limit, INBOX_LIMIT), archive };
+  return { chatType, chatId, channelId, query, from, to, direction, limit: Math.min(limit, INBOX_LIMIT), archive };
+}
+
+function nameTokens(value) {
+  const text = value.normalize("NFKC").toLowerCase().replaceAll("ё", "е");
+  if (/^[\d ()+-]+$/.test(text)) return [text.replace(/\D/g, "").replace(/^89(\d{9})$/, "79$1")].filter(Boolean);
+  return text.match(/[\p{L}\p{N}_]+/gu) ?? [];
 }
 
 function tailLines(path) {
@@ -402,12 +410,18 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
           chat: snapshot ?? chatId, sender: "Ты", source: `direct:${chatType}:${chatId}#${id}`, untrusted: true };
       });
   }
-  function messages(at, from = 0) {
+  function messages(at, accounts, from = 0, archive = false) {
     const rows = readInbox(workspaceDir, at);
-    const key = m => `${m.channelId}:${m.chatType}:${m.chatId}:${m.id}`;
-    const seen = new Set(rows.map(key));
-    const outgoing = sent(from, at).filter(m => !seen.has(key(m)));
-    return [...rows, ...outgoing].sort((a, b) => b.date.localeCompare(a.date));
+    if (archive && archiveDir) rows.push(...readInbox(archiveDir, at));
+    const seen = new Set();
+    return [...rows, ...sent(from, at)].filter(m => {
+      if (!archive && accounts && !accounts.has(m.channelId)) return false;
+      if (!m.id) return true;
+      const key = JSON.stringify([m.channelId, m.chatType, m.chatId, m.id]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).sort((a, b) => b.date.localeCompare(a.date));
   }
 
   const reads = {
@@ -424,7 +438,7 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
           };
         });
       },
-      object({ objectId }) {
+      object({ objectId, accounts }) {
         const entry = catalog().find(({ card }) => card.id === objectId);
         if (!entry) return undefined;
         const expenses = [
@@ -448,20 +462,20 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
           expenses,
           budget: budgetStats(records("budget.plan", objectId).at(-1) ?? entry.forecast, expenses),
           inbox: entry.channels.size
-            ? messages(now()).filter((m) => entry.channels.has(chatKey(m.chatType, m.chatId))).slice(0, INBOX_LIMIT)
+            ? messages(now(), accounts).filter((m) => entry.channels.has(chatKey(m.chatType, m.chatId))).slice(0, INBOX_LIMIT)
             : [],
         };
       },
-      inbox({ chatId, chatType, channelId, direction = "both", from = 0, to = now(), limit = INBOX_LIMIT, archive } = {}) {
-        const dir = archive ? archiveDir : workspaceDir;
-        if (!dir) throw Error("Архив не подключён");
-        return (archive ? readInbox(dir, to) : messages(to, from)).filter((row) =>
+      inbox({ chatId, chatType, channelId, query, accounts, direction = "both", from = 0, to = now(), limit = INBOX_LIMIT, archive } = {}) {
+        const words = query && nameTokens(query);
+        return messages(to, accounts, from, archive).filter((row) =>
+          (!words || [row.chat, row.sender, row.chatId].some(name => name && words.every(w => nameTokens(name).some(t => t.includes(w))))) &&
           Date.parse(row.date) >= from && (!chatId || row.chatId === chatId) && (!channelId || row.channelId === channelId) &&
           (!chatType || (chatId ? row.chatType === chatType : inChannel(row.chatType, chatType))) &&
           (direction === "both" || row.isOut === (direction === "outgoing"))).slice(0, limit);
       },
       questions: questions.read,
-      digest({ period = "evening" } = {}) {
+      digest({ period = "evening", accounts } = {}) {
         if (!["morning", "evening", "week"].includes(period)) throw Error("Укажи morning, evening или week");
         const at = now();
         const tomorrow = moscowDay.format(at + DAY_MS);
@@ -486,7 +500,7 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
             .reduce((sum, e) => sum + e.amountKopecks, 0),
           overdue: deadlines.filter(([due]) => due < at).map(([, record]) => record),
           soon: deadlines.filter(([due]) => due >= at && due <= endOfDay(tomorrow)).map(([, record]) => record),
-          unanswered: unanswered(messages(at), at),
+          unanswered: unanswered(messages(at, accounts), at),
         };
       },
   };

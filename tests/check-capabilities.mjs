@@ -443,6 +443,27 @@ try {
   assert.match(await sample.click("approve"), /Не выполнено/);
   assert.deepEqual(sample.mail, []);
   rmSync(join(workspace, "renamed"));
+  for (const chatType of ["telegram", "whatsapp", "max"]) {
+    const { items: [match] } = await sample.read("contacts", { chatType, query: "Душа моя" });
+    const { channelId, chatId } = match;
+    const data = { chatType, channelId, chatId, text: "Проверка восстановления" };
+    await sample.propose("messenger.send", data);
+    const offline = join(workspace, chatType, "offline");
+    writeFileSync(offline, "");
+    const combined = await sample.read("contacts", { query: "Душа моя" });
+    assert.deepEqual(combined.unavailable, [chatType]);
+    assert.equal(combined.items.length, 2);
+    assert.equal(combined.partial, true);
+    assert.deepEqual((await sample.read("messengers")).filter(m => !m.online).map(m => m.chatType), [chatType]);
+    assert.match(await sample.click("approve"), /Не выполнено/);
+    assert.deepEqual(sample.mail, []);
+    rmSync(offline);
+    await sample.propose("messenger.send", data);
+    assert.match(await sample.click("approve"), /Выполнено/);
+    await sample.click("approve");
+    assert.deepEqual(sample.mail, [`${chatType}-42-Проверка восстановления`]);
+    sample.mail.length = 0;
+  }
   sample.db.close();
   assert.deepEqual(Object.keys(actions).sort(), Object.keys(intents).sort(), "Каждое действие должно иметь сценарий");
   assert.deepEqual(Object.keys(views).sort(), availableViews.sort(), "Каждое чтение должно иметь сценарий");

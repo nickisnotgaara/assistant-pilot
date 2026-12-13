@@ -35,10 +35,13 @@ const money = value => Number.isSafeInteger(value) ? `${(value / 100).toLocaleSt
 const escape = (text) => String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 const shown = (result) => ({ content: [{ type: "text", text: JSON.stringify(result ?? null) }] });
 
-function recentMessages(channel, { items, unavailable, direct }) {
+function recentMessages(channel, { items, unavailable, direct, messengers: accounts }) {
+  const status = accounts?.find(m => m.chatType === channel);
   const lines = [`${messengers[channel]} · входящие за 7 дней · МСК`];
   if (direct) lines.push("Личные сообщения поступают напрямую.");
-  else lines.push("Для новых сообщений подключи аккаунт и включи приём в «Мессенджерах».");
+  else if (status?.online) lines.push("Аккаунт подключён. Чтобы видеть новые сообщения, включи приём в /messengers.");
+  else if (status?.saved) lines.push("Сессия сохранена, но сейчас нет связи. Проверь /messengers.");
+  else lines.push("Аккаунт не подключён. Открой /messengers и включи приём сообщений.");
   if (items.length) {
     lines.push("Журнал сообщений:");
     for (const message of items.slice(0, 5)) {
@@ -47,7 +50,7 @@ function recentMessages(channel, { items, unavailable, direct }) {
     }
   }
   if (unavailable.includes("journal")) lines.push("Журнал недоступен.");
-  if (!items.length) lines.push("В доступных данных входящих не вижу. История неполная.");
+  if (direct && !items.length) lines.push("За этот период в журнале нет входящих. История до подключения не загружается.");
   return lines.join("\n");
 }
 
@@ -328,7 +331,7 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
         const report = await reads.connections();
         const lines = [`Отвечают: ${report.readable.join(", ") || "—"}`];
         for (const { chatType, online, inbox } of report.messengers ?? []) {
-          lines.push(`Личный ${messengers[chatType]}: ${!online ? "нет связи" : inbox ? "подключён, приём включён" : "контакты и отправка"}`);
+          lines.push(`Личный ${messengers[chatType]}: ${!online ? "не в сети" : inbox ? "подключён, приём включён" : "контакты и отправка"}`);
         }
         if (report.unavailable.length) lines.push(`Нет ответа: ${report.unavailable.join(", ")}`);
         await send(lines.join("\n"), [channels]);
