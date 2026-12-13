@@ -47,7 +47,9 @@ test("account management only opens from the owner's private menu, never via a m
     });
   const { chat, sent, callback } = fixture(t, false, {}, {}, pair);
   await chat.read("menu");
-  const button = sent[0].buttons.flat().find(b => b.text === "Мессенджеры").callback_data;
+  assert.equal(sent[0].buttons.is_persistent, true);
+  await chat.command("Все разделы");
+  const button = sent.at(-1).buttons.flat().find(b => b.text === "Мессенджеры").callback_data;
   await callback(button, { senderId: "22" });
   await callback(button, { isGroup: true });
   await callback(button, { auth: { isAuthorizedSender: false } });
@@ -58,7 +60,7 @@ test("account management only opens from the owner's private menu, never via a m
   assert.equal(messages[0].reply_markup.inline_keyboard[0][0].web_app.url, "https://pilot.example.org/messengers");
   const member = fixture(t);
   await member.chat.read("menu");
-  assert.ok(!member.sent[0].buttons.flat().some(b => b.callback_data === button));
+  assert.ok(!member.sent[0].buttons.keyboard.flat().includes("Мессенджеры"));
   await member.callback(button);
   assert.equal(messages.length, 1);
 });
@@ -92,7 +94,7 @@ test("a preview that failed to deliver never grants permission", async (t) => {
 test("the owner can recover a pending card from the menu without renewing or repeating it", async t => {
   const { chat, sent, executed, callback } = fixture(t);
   await chat.propose("singularity.create", task);
-  await chat.read("menu");
+  await chat.command("Все разделы");
   const pending = sent.at(-1).buttons.flat().find(b => b.text === "На подтверждение").callback_data;
   await callback(pending, { senderId: "22" });
   assert.equal(sent.length, 2);
@@ -114,7 +116,7 @@ test("service shortcuts work without a model and one offline inbox does not hide
     drive: async () => ({ items: [{ name: "Смета на ремонт" }] }),
     portfolio: () => [{ object: "Объект А", budget: { paidKopecks: 75000, remainingBudgetKopecks: null }, payments: [] }],
   });
-  await chat.read("menu");
+  await chat.command("Все разделы");
   for (const [title, expected] of [["Почта", /Gmail.*недоступ.*Договор от продавца/is], ["amoCRM", /Квартира 17/],
     ["Google Диск", /Смета на ремонт/], ["Финансы", /Объект А.*750 ₽/s]]) {
     const button = sent[0].buttons.flat().find(b => b.text === title);
@@ -124,59 +126,43 @@ test("service shortcuts work without a model and one offline inbox does not hide
   }
 });
 
-test("channel buttons show recent CRM activity without passing through old conversation history", async (t) => {
-  const { callback, sent, chat } = fixture(t, false, {
-    inbox: async ({ chatType }) => ({
-      items: [], addressChanged: true, unavailable: [],
-      crmEvents: [{ chatType, date: "2026-12-12T12:54:39Z", contact: "Сергей", url: "https://example.amocrm.ru/leads/detail/12" }],
-    }),
+test("keyboard routes channel names directly, without treating free text as a command", async t => {
+  const { sent, chat } = fixture(t, false, {
+    inbox: async ({ chatType }) => ({ direct: true, items: [
+      { sender: "Сергей", text: chatType, date: "2026-12-12T12:54:39Z" },
+    ], unavailable: [] }),
   });
-  await chat.read("menu");
-  const button = sent[0].buttons.flat().find((b) => b.text === "Telegram");
-  await callback(button.callback_data, { senderId: "22" });
-  assert.equal(sent.length, 1);
-  await callback(button.callback_data);
-  assert.match(sent[1].text, /Telegram.*12\.12.*15:54.*Сергей/s);
-  assert.match(sent[1].text, /без текста/i);
-  assert.match(sent[1].text, /https:\/\/example.amocrm.ru\/leads\/detail\/12/);
-  assert.doesNotMatch(sent[1].text, /неотвечен|WhatsApp/);
+  assert.equal(await chat.command("Прочитай Telegram"), false);
+  for (const name of ["Telegram", "MAX", "WhatsApp"]) {
+    assert.equal(await chat.command(name), true);
+    assert.ok(sent.at(-1).text.endsWith("Сергей: " + name.toLowerCase()));
+  }
 });
 
-test("a fresh message keeps earlier activity visible, without duplicating its own CRM event", async t => {
-  const { callback, sent } = fixture(t, false, {
-    inbox: async () => ({
-      webhookReady: true, unavailable: [],
-      items: [{ date: "2026-12-12T15:22:49Z", sender: "Олег", text: "Документы готовы" }],
-      crmEvents: [
-        { date: "2026-12-12T15:22:49Z", contact: "Олег", matchedInJournal: true },
-        { date: "2026-12-12T12:54:39Z", contact: "Андрей", matchedInJournal: false },
-      ],
-    }),
-  });
-  await callback("pflip:inbox:telegram");
-  assert.equal(sent[0].text.match(/Олег/g).length, 1);
-  assert.match(sent[0].text, /Документы готовы.*без текста.*Андрей/s);
-});
-
-test("a changed tunnel prompts once per approved connection and never switches by itself", async (t) => {
-  let changes = 0;
-  const { chat, sent, callback } = fixture(t, false, {
-    wazzup: async () => ({ addressChanged: true, receiverReady: true }),
-  }, {
-    "wazzup.connect": { available: () => true, execute: () => ({ reference: String(++changes) }) },
-  });
-  await chat.checkReceiver();
-  assert.equal(sent.length, 0);
-  await chat.propose("wazzup.connect", {});
-  await callback(sent[0].buttons[0][0].callback_data);
-  await Promise.all([chat.checkReceiver(), chat.checkReceiver()]);
-  await chat.checkReceiver();
-  assert.equal(changes, 1);
-  assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /адрес/i);
-  await callback(sent[1].buttons[0][0].callback_data);
-  assert.equal(sent[2].buttons[0][0].text, "Подтвердить");
-  assert.equal(changes, 1);
+test("Drive button proposes only the selected file and delivers it once to the requester", async t => {
+  const delivered = [];
+  const file = { id: "one", name: "Счета.pdf", mimeType: "application/pdf" };
+  const { sent, chat, callback } = fixture(t, false, {
+    drive: async () => ({ items: [file, { id: "two", name: "Фото", mimeType: "application/vnd.google-apps.folder" }] }),
+  }, { "drive.file": {
+    available: () => true,
+    prepare: () => ({ label: file.name }),
+    execute: async ({ fileId }, _id, recipient) => {
+      delivered.push({ fileId, recipient });
+      return { reference: "123" };
+    },
+  } });
+  await chat.command("Google Диск");
+  const buttons = sent[0].buttons.flat().filter(b => b.text.startsWith("Скачать"));
+  assert.equal(buttons.length, 1);
+  await callback(buttons[0].callback_data);
+  assert.match(sent.at(-1).text, /Счета.pdf/);
+  const approve = sent.at(-1).buttons[0][0].callback_data;
+  await callback(approve, { senderId: "22" });
+  assert.equal(delivered.length, 0);
+  await callback(approve);
+  await callback(approve);
+  assert.deepEqual(delivered, [{ fileId: "one", recipient: "11" }]);
 });
 
 test("unsupported actions and misleading dates never get a confirmation button", async (t) => {

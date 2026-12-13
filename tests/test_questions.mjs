@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { localPilot } from "../voice-pilot/approval-plugin/local.mjs";
 import { pilotChat } from "../voice-pilot/approval-plugin/chat.mjs";
-import { messageReview, readMedia, extractQuestions } from "../voice-pilot/approval-plugin/message-review.mjs";
+import { messageReview, extractQuestions } from "../voice-pilot/approval-plugin/message-review.mjs";
 import { sendNotices } from "../voice-pilot/approval-plugin/notices.mjs";
 import { overview } from "../voice-pilot/approval-plugin/overview.mjs";
 
@@ -21,11 +21,10 @@ function fixture(t) {
   const now = () => at;
   const sent = [];
   const send = async (text, buttons) => ({ messageId: sent.push({ text, buttons }) });
-  const media = async () => ({ text: "Смета по Ленина на 485 000 рублей", document: true });
   function append(id, text, fields) {
     appendFileSync(join(workspace, "ledger/inbox.jsonl"), JSON.stringify({
-      id, text, chat_type: "whatsapp", channel_id: "wa", chat_id: "79001234567", sender: "Андрей",
-      source: `wazzup:source#${id}`, is_out: false, date: new Date(at).toISOString(), ...fields,
+      id, text, chat_type: "whatsapp", channel_id: "direct:whatsapp:11", chat_id: "79001234567", sender: "Андрей",
+      source: `direct:source#${id}`, is_out: false, date: new Date(at).toISOString(), ...fields,
     }) + "\n");
   }
   let db;
@@ -34,15 +33,15 @@ function fixture(t) {
     db?.close();
     db = new DatabaseSync(join(workspace, "approval.sqlite"));
     const local = localPilot({ db, workspaceDir: workspace, now });
-    const { reads, supplement } = overview(local.reads, remote, undefined, now);
-    const review = messageReview({ local, reads, db, workspace, now, extract, media });
+    const { reads } = overview(local.reads, remote, undefined, now);
+    const review = messageReview({ local, db, workspace, now, extract });
     const chat = pilotChat({ db, owner: "11", actions: { ...local.actions, ...actions }, reads, send, now, remember: local.questions.save });
     const click = (button, sender = "11") => chat.callback({
       channel: "telegram", accountId: "default", senderId: sender, conversationId: sender, isGroup: false,
       auth: { isAuthorizedSender: true }, callback: { chatId: sender, payload: button.callback_data.slice(6) },
       respond: { reply: async ({ text }) => send(text), clearButtons: async () => {} },
     });
-    const notify = () => sendNotices({ reads: local.reads, recipients: [{ send, deliver: chat.deliver }], now: at, supplement, attention: local.questions.attention });
+    const notify = () => sendNotices({ reads: local.reads, recipients: [{ send, deliver: chat.deliver }], attention: local.questions.attention });
     return { ...local, review, chat, click, notify };
   }
   return { sent, send, open, append, set: value => { at = Date.parse(value); } };
@@ -50,10 +49,9 @@ function fixture(t) {
 
 const promise = { kind: "waiting", title: "Прислать смету", doc: "estimate", due: "2026-12-15", when: "завтра" };
 const moved = { kind: "move", when: "пятницу", due: "2026-12-18" };
-const document = { chat_type: "telegram", chat_id: "12", channel_id: "tg", contact_phone: "+79001234567",
-  content_uri: "https://store.wazzup24.com/estimate.pdf", type: "document" };
+const document = { chat_type: "telegram", chat_id: "12", channel_id: "direct:telegram:11", contact_phone: "+79001234567" };
 
-test("promise, revised due date, Telegram delivery after restart; wrong person or object cannot settle it", async t => {
+test("a delivery claim without a document after restart requires verification", async t => {
   const f = fixture(t);
   const extract = async input => {
     const { text, open } = input;
@@ -86,9 +84,9 @@ test("promise, revised due date, Telegram delivery after restart; wrong person o
   f.append("f", "Вот смета", document);
   await ctx.review.tick();
   const q = ctx.reads.questions({ questionId: initial.id });
-  assert.ok(q.closedAt);
-  assert.equal(q.history.at(-1).source, "wazzup:source#f");
-  assert.equal(ctx.reads.object({ objectId: "a" }).questions.counts.closed, 1);
+  assert.ok(q.check && !q.closedAt);
+  assert.equal(q.history.at(-1).source, "direct:source#f");
+  assert.equal(ctx.reads.object({ objectId: "a" }).questions.counts.open, 1);
   assert.equal(ctx.reads.object({ objectId: "a" }).agreements.length, 0);
   assert.equal(ctx.reads.questions().coverage.pending, 0);
 });
@@ -111,12 +109,9 @@ test("a message cannot invent a quote, issue commands, or close a question with 
   await ctx.review.tick();
   assert.equal(ctx.reads.questions().items[0].check, true);
   assert.equal(ctx.reads.questions().counts.open, 1);
-  let requests = 0;
-  await assert.rejects(readMedia({ uri: "https://store.wazzup24.com.example.org/evil.pdf" }, {}, () => requests++));
-  assert.equal(requests, 0);
 });
 
-test("a changed question cancels the old reply; a confirmed outbound appears once before and after webhook echo", async t => {
+test("a changed question cancels the old reply; a confirmed outbound appears once before and after account echo", async t => {
   const f = fixture(t);
   let calls = 0;
   const ctx = f.open(async ({ text, open, out }) => ({ items: out ? [] : [
@@ -157,7 +152,7 @@ test("owner sees stable numbered questions; snooze, stale confirmation, close an
   assert.equal(ctx.reads.questions({ filter: "promises" }).total, 1);
   const latest = () => f.sent.at(-1);
   const button = name => latest().buttons.flat().find(b => b.text.includes(name));
-  await ctx.chat.read("menu");
+  await ctx.chat.command("Все разделы");
   await ctx.click(button("Разобрать"));
   const first = button("1.");
   const snap = ctx.reads.questions({ review: true });
@@ -187,63 +182,40 @@ test("owner sees stable numbered questions; snooze, stale confirmation, close an
   assert.equal(ctx.reads.questions().counts.open, 2);
 });
 
-test("Moscow morning, evening, weekend, urgent deadline and mail coverage survive scheduler replay", async t => {
+test("personal USD debt survives restart without a property or expense and can be closed", async t => {
   const f = fixture(t);
-  const extract = async ({ text }) => ({ items: [{ kind: "decision", title: "Аванс?", quote: text,
-    due: "2026-12-20T10:00:00+03:00", when: "10:00" }], summary: "Аванс до 10:00" });
-  const remote = {
-    gmail: async ({ messageId }) => !messageId ? { items: [{ id: "mail" }] } :
-      { id: messageId, headers: { from: "Андрей <a@example.org>" }, internalDate: Date.parse("2026-12-20T08:15:00+03:00"), body: "Аванс до 10:00" },
-    mailru: async () => { throw Error("offline"); },
-    calendar: async ({ start }) => ({ items: [{ summary: start.startsWith("2026-12-20") ? "Замер" : "Просмотр", start: { dateTime: start } }] }),
-    singularity: async () => ({ items: [] }), wazzup: async () => ({ webhookReady: false }),
-  };
-  const ctx = f.open(extract, remote);
-  f.set("2026-12-20T08:31:00+03:00");
-  ctx.actions["digest.schedule"].execute({ hour: 8, minute: 30, eveningHour: 19, eveningMinute: 0, weekly: true, mail: true, alerts: true }, "s");
-  await ctx.review.mail();
-  await ctx.review.tick();
-  await ctx.notify();
-  await ctx.notify();
-  assert.equal(f.sent.length, 2);
-  assert.match(f.sent[0].text, /Срочно/);
-  assert.match(f.sent[1].text, /20.12, воскресенье · Утро.*Вопросов к тебе: 1.*Замер.*mailru/s);
-  assert.doesNotMatch(f.sent[1].text, /Просмотр/);
-  assert.ok(f.sent[1].buttons.flat().some(b => b.text === "Разобрать вопросы"));
-  f.set("2026-12-20T19:00:00+03:00");
-  const restarted = f.open(extract, remote);
-  await restarted.notify();
-  await restarted.notify();
-  assert.equal(f.sent.length, 4);
-  assert.match(f.sent[2].text, /Вечер.*Завтра.*Просмотр.*Просрочено: 1/s);
-  assert.match(f.sent[3].text, /14.12–20.12.*Итоги недели/);
+  let ctx = f.open();
+  const details = { direction: "mine", person: "Иван", title: "За работу", amount: "420", currency: "USD" };
+  await assert.rejects(ctx.chat.propose("promise.create", { ...details, amount: "0" }));
+  await assert.rejects(ctx.chat.propose("promise.create", { ...details, currency: undefined }));
+  await ctx.chat.propose("promise.create", details);
+  const approve = () => ctx.click(f.sent.at(-1).buttons[0][0]);
+  assert.equal(ctx.reads.questions().total, 0);
+  await approve();
+  ctx = f.open();
+  assert.equal(ctx.reads.objects().length, 2);
+  assert.equal(ctx.reads.digest().paidKopecks, 0);
+  await ctx.chat.command("Мои обещания");
+  assert.match(f.sent.at(-1).text, /Иван: 420 USD · За работу/);
+  const [q] = ctx.reads.questions({ filter: "promises" }).items;
+  assert.equal(q.objectId, undefined);
+  await ctx.chat.propose("question.update", { questionId: q.id, version: q.version, operation: "resolve", reason: "Вернул" });
+  await approve();
+  assert.equal(ctx.reads.questions({ filter: "promises" }).total, 0);
+  await ctx.chat.propose("promise.create", { ...details, direction: "theirs", amount: "20.10", currency: "EUR" });
+  await approve();
+  assert.equal(ctx.reads.questions({ filter: "waiting" }).items[0].amount, "20.10");
 });
 
-test("enabling delivery after lunch does not send a stale morning digest", async t => {
+test("only direct messages enter review; reports require a request", async t => {
   const f = fixture(t);
-  const ctx = f.open();
-  f.set("2026-12-14T18:30:00+03:00");
-  ctx.actions["digest.schedule"].execute({ hour: 8, minute: 30, eveningHour: 19, eveningMinute: 0 }, "s");
+  const ctx = f.open(async ({ text }) => ({ items: [{ kind: "decision", title: text, quote: text }] }));
+  f.append("old", "Old", { channel_id: "legacy", source: "legacy:old" });
+  f.append("new", "New");
+  await ctx.review.tick();
+  assert.deepEqual(ctx.reads.questions().items.map(q => q.title), ["New"]);
   await ctx.notify();
   assert.equal(f.sent.length, 0);
-  f.set("2026-12-14T19:00:00+03:00");
-  await ctx.notify();
-  assert.match(f.sent[0].text, /Вечер · МСК/);
-});
-
-test("fresh Telegram traffic does not hide an earlier missed WhatsApp event in the evening report", async t => {
-  const f = fixture(t);
-  f.set("2026-12-14T19:01:00+03:00");
-  const ctx = f.open(async () => ({ items: [] }), {
-    amo: async () => ({ items: [
-      { date: "2026-12-14T16:01:00Z", chatType: "telegram", contact: "Уже в журнале", isOut: false },
-      { date: "2026-12-14T15:02:00Z", chatType: "whatsapp", contact: "Пропущен", isOut: false },
-    ] }),
-  });
-  ctx.actions["digest.schedule"].execute({ hour: 19, minute: 0 }, "s");
-  f.append("tg", "Привет", { chat_type: "telegroup" });
-  await ctx.review.tick();
-  await ctx.notify();
-  assert.match(f.sent[0].text, /Пропущен.*часть входящих amoCRM/s);
-  assert.doesNotMatch(f.sent[0].text, /Уже в журнале/);
+  await ctx.chat.command("Утро");
+  assert.match(f.sent[0].text, /Утро · МСК/);
 });

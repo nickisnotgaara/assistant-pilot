@@ -1,7 +1,7 @@
 [Unit]
-Description=Flipper Wazzup ingress tunnel
-After=flipper-inbox.service network-online.target
-Wants=flipper-inbox.service network-online.target
+Description=Flipper account pairing tunnel
+After=flipper-pairing.service network-online.target
+Wants=flipper-pairing.service network-online.target
 StartLimitIntervalSec=0
 
 [Service]

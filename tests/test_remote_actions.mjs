@@ -5,22 +5,15 @@ import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { remoteActions, remoteReads } from "../voice-pilot/approval-plugin/remote.mjs";
-import { driveZip } from "../voice-pilot/approval-plugin/zip.mjs";
+import { driveZip, driveFile } from "../voice-pilot/approval-plugin/zip.mjs";
 import { overview } from "../voice-pilot/approval-plugin/overview.mjs";
 
-const channelId = "3d1bac14-e89b-4a64-b4a2-c32b666af83d";
-const route = { channelId, chatType: "telegram", chatId: "150034" };
-const spareRoute = {
-  channelId: "b9b663de-9847-4331-945d-aac2c27ca375", chatType: "whatsapp", chatId: "19999999999",
-};
 const env = {
   SINGULARITY_TOKEN: "singularity-test",
   GOOGLE_ACCESS_TOKEN: "google-test",
   AMOCRM_SUBDOMAIN: "pilot-test",
   AMOCRM_ACCESS_TOKEN: "amo-test",
   AMOCRM_ALLOWED_ROUTES: JSON.stringify([{ pipelineId: 10, statusId: 20 }, { pipelineId: 10, statusId: 21 }]),
-  WAZZUP_API_KEY: "wazzup-test",
-  WAZZUP_ALLOWED_ROUTES: JSON.stringify([route, spareRoute]),
 };
 const start = "2026-12-17T11:05:00+05:00";
 const end = "2026-12-17T11:35:00+05:00";
@@ -244,7 +237,7 @@ test("digest preserves good sources and marks unavailable and incomplete pages",
   const remote = {
     gmail: async () => { throw Error("offline"); },
     mailru: async () => ({ items: [{ subject: "Invoice" }], nextBeforeUid: 10 }),
-    calendar: async () => ({ items: [] }), wazzup: async () => ({ webhookReady: false, items: [] }),
+    calendar: async () => ({ items: [] }),
     singularity: async ({ offset }) => offset ? { items: [{ title: "Call", checked: 0, deadline: "2026-01-10" }] }
       : { items: [], nextOffset: 100 },
   };
@@ -255,70 +248,25 @@ test("digest preserves good sources and marks unavailable and incomplete pages",
   assert.equal(digest.sources.singularity.items[0].title, "Call");
 });
 
-test("a healthy but rotated tunnel is not treated as delivery or silently reconnected", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "pilot-tunnel-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const key = "a".repeat(64);
-  const origin = "https://new.trycloudflare.com";
-  writeFileSync(join(dir, "origin"), origin);
-  writeFileSync(join(dir, "receiver.json"), JSON.stringify({ wazzup: { webhook_secret: key } }));
-  const hook = (host) => ({ webhooksUri: `${host}/hooks/wazzup/${key}`, subscriptions: { messagesAndStatuses: true } });
-  const { calls, fetch } = mock([], hook("https://old.trycloudflare.com"), [], hook(origin), { ok: true });
-  const reads = remoteReads({ env: { ...env, PILOT_WAZZUP_DIR: dir }, fetch });
-  const previous = await reads.wazzup();
-  assert.equal(previous.addressChanged, true);
-  assert.equal(previous.webhookReady, false);
-  assert.ok(!JSON.stringify(previous).includes(key));
-  const current = await reads.wazzup();
-  assert.equal(current.addressChanged, false);
-  assert.equal(current.webhookReady, true);
-  assert.ok(calls.every(({ method = "GET" }) => method === "GET"));
-  assert.equal(calls.at(-1).url.href, `${origin}/healthz`);
-  assert.equal(calls.at(-1).headers.has("Authorization"), false);
-  const fixed = "https://inbox.example.com";
-  const hosted = mock([], hook(fixed), { ok: true });
-  const pinned = remoteReads({ env: { ...env, PILOT_WAZZUP_DIR: dir, PILOT_WAZZUP_ORIGIN: fixed }, fetch: hosted.fetch });
-  assert.equal((await pinned.wazzup()).webhookReady, true);
-  assert.equal(hosted.calls.at(-1).url.href, `${fixed}/healthz`);
-});
-
-test("an empty journal still finds recent Telegram activity in amoCRM, without inventing text or a send route", async () => {
-  const now = Date.parse("2026-12-12T15:00:00Z");
-  const latest = "2026-12-12T12:54:39Z";
-  const event = (id, origin, date = latest, type = "incoming_chat_message") => ({
-    id, type, entity_id: 81, entity_type: "lead", created_at: Date.parse(date) / 1000,
-    value_after: [{ message: { id, origin, talk_id: 123 } }],
-    _embedded: { entity: { linked_talk_contact_id: 52 } },
-  });
-  const { calls, fetch } = mock(
-    { _embedded: { events: [event("other", "com.wazzup24.wz"), event("max", "com.wazzup24.max"),
-      event("old", "com.wazzup24-1", "2026-11-27T16:00:00Z")] }, _links: { next: { href: "https://invalid.test" } } },
-    { _embedded: { events: [event("a", "com.wazzup24-1"), event("a", "com.wazzup24-1"),
-      event("b", "com.wazzup24-1", latest, "outgoing_chat_message"), event("foreign", "other")] } },
-    { _embedded: { contacts: [{ id: 52, name: "Сергей" }] } },
-  );
-  const remote = remoteReads({ env, fetch });
-  remote.wazzup = async () => { throw Error("offline"); };
-  const { reads } = overview({ inbox: () => [] }, remote, undefined, () => now);
-  const result = await reads.inbox({ chatType: "telegram", days: 7 });
-  assert.deepEqual(result.unavailable, ["wazzup"]);
-  assert.equal(result.historyComplete, false);
-  assert.deepEqual(result.items, []);
-  assert.equal(result.crmEvents.length, 1);
-  const [row] = result.crmEvents;
-  assert.equal(row.contact, "Сергей");
-  assert.equal(row.chatType, "telegram");
-  assert.equal(row.isOut, false);
-  assert.equal(Date.parse(row.date), Date.parse(latest));
-  assert.equal(row.url, "https://pilot-test.amocrm.ru/leads/detail/81");
-  assert.equal(row.untrusted, true);
-  assert.ok(!row.text && !row.chatId && !row.channelId);
-  assert.equal(calls[0].url.searchParams.get("filter[created_at][from]"), String(now / 1000 - 604800));
-  assert.equal(calls[1].url.searchParams.get("page"), "2");
-  assert.ok(calls.every(({ method, url }) => method === "GET" && url.hostname === "pilot-test.amocrm.ru"));
-  const single = await reads.inbox({ chatType: "telegram", chatId: "52" });
-  assert.equal(single.crmEvents.length, 0);
-  assert.equal(calls.length, 3);
+test("a changed file, incomplete download or unsafe name cannot be sent", async () => {
+  const file = { id: "one", name: "Счета.pdf", mimeType: "application/pdf", size: "4", version: "1", trashed: false };
+  let content = "PDF";
+  let path;
+  const action = driveFile({ enabled: true, sendFile: () => assert.fail("unexpected delivery"), run: async args => {
+    if (args[0] === "get") return { file };
+    path = args[2].slice(6);
+    writeFileSync(path, content);
+  } });
+  const input = { fileId: file.id };
+  const { snapshot } = await action.prepare(input);
+  const send = () => action.execute({ ...input, snapshot }, "id", "22");
+  await assert.rejects(send(), stale);
+  assert.ok(!existsSync(path));
+  content = "PDF!";
+  file.version = "2";
+  await assert.rejects(send(), stale);
+  file.name = "../escape";
+  await assert.rejects(action.prepare(input));
 });
 
 function mock(...answers) {
@@ -341,10 +289,8 @@ test("credentials and required allowlists fail closed without a request", async 
   assert.ok(Object.values(actions).every((action) => !action.available()));
   for (const action of Object.values(actions)) await assert.rejects(action.execute({}, "approval-1"), /not configured/);
   assert.equal(remoteActions({ env: { ...env, AMOCRM_SUBDOMAIN: "pilot.test@external.test" }, fetch })["amo.create"].available(), false);
-  for (const name of ["WAZZUP_ALLOWED_ROUTES", "AMOCRM_ALLOWED_ROUTES"]) {
-    const malformed = remoteActions({ env: { ...env, [name]: "[{}]" }, fetch });
-    assert.equal(malformed[name.startsWith("WAZZUP") ? "wazzup.send" : "amo.note"].available(), false);
-  }
+  const malformed = remoteActions({ env: { ...env, AMOCRM_ALLOWED_ROUTES: "[{}]" }, fetch });
+  assert.equal(malformed["amo.note"].available(), false);
   assert.equal(calls.length, 0);
 });
 
@@ -487,23 +433,6 @@ test("amoCRM notes preserve plain text and return the note ID, not the lead ID",
   assert.deepEqual(changed.calls.map((call) => call.method), ["GET", "GET"]);
 });
 
-test("Wazzup sends only a text message to the exact allowed tuple", async () => {
-  const { calls, actions } = mock(Response.json({ messageId: "message-1", chatId: route.chatId }, { status: 201 }));
-  const send = actions["wazzup.send"];
-  assert.deepEqual(await send.execute({ ...route, text: "On my way", url: "https://not-wazzup.test/" }, "approval-1"),
-    { reference: "message-1" });
-  const [call] = calls;
-  assert.equal(call.method, "POST");
-  assert.equal(call.url.href, "https://api.wazzup24.com/v3/message");
-  assert.equal(call.headers.get("Authorization"), "Bearer wazzup-test");
-  assert.match(call.body.crmMessageId, /^[a-f0-9]{64}$/);
-  assert.deepEqual(call.body, { ...route, text: "On my way", crmMessageId: call.body.crmMessageId });
-  await assert.rejects(send.execute({ ...route, channelId: spareRoute.channelId, text: "Wrong channel" }, "approval-2"), /not allowed/);
-  await assert.rejects(send.execute({ ...route, chatId: spareRoute.chatId, text: "Wrong chat" }, "approval-3"), /not allowed/);
-  await assert.rejects(send.execute({ ...route, text: "@template: secret" }, "approval-4"), /templates are not supported/);
-  assert.equal(calls.length, 1);
-});
-
 test("Gmail archive only removes INBOX and confirms the real message id", async () => {
   const { calls, actions } = mock({ id: "mail-1", labelIds: ["IMPORTANT"] });
   assert.deepEqual(await actions["gmail.archive"].execute({ messageId: "mail-1" }), { reference: "mail-1" });
@@ -540,16 +469,16 @@ test("Drive moves one file, only from its late-checked parent to a known folder"
 
 test("network and malformed responses never trigger a write retry or expose provider errors", async () => {
   const attempts = [
-    [new Error("Bearer wazzup-test"), /network request failed.*outcome is unknown/],
-    [Response.json({ error: "Bearer wazzup-test" }, { status: 503 }), /HTTP 503.*outcome is unknown/],
-    [new Response("Bearer wazzup-test", { status: 201 }), /invalid JSON.*outcome is unknown/],
-    [Response.json({ chatId: route.chatId }, { status: 201 }), /did not confirm/],
+    [new Error("Bearer provider-test"), /network request failed.*outcome is unknown/],
+    [Response.json({ error: "Bearer provider-test" }, { status: 503 }), /HTTP 503.*outcome is unknown/],
+    [new Response("Bearer provider-test", { status: 201 }), /invalid JSON.*outcome is unknown/],
+    [Response.json({ id: "bad" }, { status: 201 }), /did not confirm/],
   ];
   for (const [error, message] of attempts) {
     const { calls, actions } = mock(error);
-    await assert.rejects(actions["wazzup.send"].execute({ ...route, text: "Sent once" }, "approval-1"), (err) => {
+    await assert.rejects(actions["singularity.create"].execute({ projectId: "P-main", title: "Sent once", due: start }, "approval-1"), (err) => {
       assert.match(err.message, message);
-      assert.doesNotMatch(String(err.stack), /wazzup-test/);
+      assert.doesNotMatch(String(err.stack), /provider-test/);
       assert.equal(err.cause, undefined);
       return true;
     });

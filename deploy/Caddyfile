@@ -1,7 +1,7 @@
-{$PILOT_WAZZUP_HOST} {
-	@inbox path /healthz /hooks/wazzup/* /messengers
+{$PILOT_PAIRING_HOST} {
+	@inbox path /messengers
 	handle @inbox {
-		reverse_proxy 127.0.0.1:8788
+		reverse_proxy 127.0.0.1:8790
 	}
 	handle {
 		respond 404

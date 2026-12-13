@@ -59,6 +59,7 @@ fi
 : >> "$state/.flipper-pilot"
 export OPENCLAW_STATE_DIR="$state" OPENCLAW_CONFIG_PATH="$state/openclaw.json"
 export PILOT_VOICE_WORKSPACE="$state/workspace" PILOT_APPROVAL_DB="$state/approvals.sqlite"
+export PILOT_PAIRING_DIR="$state/pairing"
 export PILOT_VOICE_TRANSCRIBER="$root/scripts/transcribe-voice.py"
 export PILOT_APPROVAL_PLUGIN="$root/voice-pilot/approval-plugin"
 export PILOT_MAIL_SCRIPT="$root/scripts/pilot-mail.py"

@@ -80,12 +80,6 @@ export const intents = {
     chatId: field("ID получателя", id), text: untrustedText,
     questionId: field("По вопросу", id, true), version: field("Версия", numberId, true),
   }],
-  "wazzup.send": ["Wazzup: отправить сообщение в группу", {
-    channelId: field("ID канала", id), chatType: field("Мессенджер", choice("telegroup", "whatsgroup", "maxgroup")),
-    chatId: field("ID чата получателя", id), text: untrustedText,
-    questionId: field("По вопросу", id, true), version: field("Версия", numberId, true),
-  }],
-  "wazzup.connect": ["Wazzup: направить новые сообщения и статусы в журнал ассистента. Прежний адрес перестанет их получать. Подписки сохранятся.", {}],
   "gmail.archive": ["Gmail: убрать письмо из Входящих", { messageId: field("ID письма", id) }],
   "gmail.send": ["Gmail: отправить письмо", email],
   "mailru.send": ["Mail.ru: отправить письмо", email],
@@ -95,6 +89,7 @@ export const intents = {
   "drive.move": ["Google Drive: переместить документ", {
     fileId: field("ID файла", id), fromFolderId: field("Из папки", id), toFolderId: field("В папку", id),
   }],
+  "drive.file": ["Google Drive: отправить файл в этот чат Telegram", { fileId: field("ID файла", id) }],
   "drive.zip": ["Google Drive: отправить папку ZIP-архивом в Telegram", {
     folderId: field("ID папки", id), title,
   }],
@@ -131,14 +126,20 @@ export const intents = {
     reason: field("Основание", short), until: field("Вернуться к вопросу", timestamp, true),
     objectId: { ...objectId, optional: true },
   }],
-  "digest.schedule": ["Недвижимость · ежедневные сводки (МСК)", {
-    hour: field("Часы", integer(0, 23)), minute: field("Минуты", integer(0, 59)),
-    eveningHour: field("Вечером, часы", integer(12, 23), true), eveningMinute: field("Вечером, минуты", integer(0, 59), true),
-    alerts: field("Срочные уведомления", choice(true, false), true),
-    mail: field("Разбирать Gmail и входящие Mail.ru через DeepSeek (сначала за сутки)", choice(true, false), true),
-    weekly: field("Итоги недели по воскресеньям", choice(true, false), true),
+  "promise.create": ["Личные обещания: добавить запись", {
+    direction: field("Кто обещал", choice("mine", "theirs")),
+    person: field("С кем", short), title, due: field("Срок", dueDate, true),
+    amount: field("Сумма", value => {
+      const amount = typeof value === "number" ? String(value) : short(value).replace(",", ".");
+      if (!/^(?:0|[1-9]\d{0,14})(?:\.\d{1,4})?$/.test(amount) || !/[1-9]/.test(amount)) throw Error("Нужна положительная сумма");
+      return amount;
+    }, true),
+    currency: field("Валюта", value => {
+      const code = short(value).toUpperCase();
+      if (!Intl.supportedValuesOf("currency").includes(code)) throw Error("Укажи код валюты, например USD");
+      return code;
+    }, true),
   }],
-  "digest.pause": ["Ассистент: приостановить ежедневную сводку", {}],
 };
 
 export function intent(kind, details, context = {}) {
@@ -155,22 +156,17 @@ export function intent(kind, details, context = {}) {
   if (data.start && Date.parse(data.end) <= Date.parse(data.start)) throw Error("End must be after start");
   if (kind === "drive.move" && data.fromFolderId === data.toFolderId) throw Error("Folder did not change");
   if (data.payBy && data.state !== "committed") throw Error("Срок оплаты нужен только для неоплаченного расхода");
-  if (kind === "digest.schedule") validateSchedule(data);
-  if (["wazzup.send", "messenger.send"].includes(kind) && Boolean(data.questionId) !== Boolean(data.version)) throw Error("Нужны ID и версия вопроса");
+  if (kind === "promise.create" && Boolean(data.amount) !== Boolean(data.currency)) throw Error("Укажи сумму и валюту вместе");
+  if (kind === "messenger.send" && Boolean(data.questionId) !== Boolean(data.version)) throw Error("Нужны ID и версия вопроса");
   if (kind === "question.update" && ((data.operation === "snooze") !== Boolean(data.until) ||
       (data.operation === "assign") !== Boolean(data.objectId))) throw Error("Проверь дату отсрочки или объект");
   if (kind === "reminder.create" && Date.parse(data.due) <= Date.now()) throw Error("Reminder must be in the future");
   const lines = [heading];
-  if (kind === "digest.schedule") {
-    const hm = (h, m) => [h, m].map(v => String(v).padStart(2, "0")).join(":");
-    lines.push(`${hm(data.hour, data.minute)}${data.eveningHour == null ? "" : ` и ${hm(data.eveningHour, data.eveningMinute)}`}`);
-    for (const key of ["alerts", "mail", "weekly"]) lines.push(`${fields[key].label}: ${data[key] ? "да" : "нет"}`);
-    return { data, preview: `${lines.join("\n")}\n\nЗаменить расписание?` };
-  }
   if (context.object) lines.push(`Объект: ${short(context.object)}`);
   if (context.target) lines.push(`Адресат или запись: ${short(context.target)}`);
   for (const [key, value] of Object.entries(data)) {
     if (key === "operation") lines.push(`Действие: ${{ resolve: "закрыть", reopen: "открыть заново", snooze: "отложить", assign: "привязать вопрос и будущие сообщения этого диалога к объекту" }[value]}`);
+    else if (key === "direction") lines.push(value === "mine" ? "Обязательство: моё" : "Обязательство: передо мной");
     else if (value === null) lines.push(`${fields[key].label}: не назначен`);
     else if (key.endsWith("Kopecks")) lines.push(`${key === "amountKopecks" ? "Сумма" : fields[key].label}: ${(value / 100).toFixed(2)} ₽`);
     else if (kind === "expense.record" && key === "state") {
@@ -178,17 +174,6 @@ export function intent(kind, details, context = {}) {
     } else lines.push(`${fields[key].label}: ${String(value).includes("\n") ? "\n" : ""}${value}`);
   }
   return { data, preview: `${lines.join("\n")}\n\nПока ничего не изменилось. Подтвердить?` };
-}
-
-export function validateSchedule(data) {
-  const { hour, minute, eveningHour, eveningMinute } = data;
-  const valid = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
-  if (!valid(hour, 23) || !valid(minute, 59) ||
-      ((eveningHour !== undefined || eveningMinute !== undefined) &&
-        (!valid(eveningHour, 23) || eveningHour < 12 || hour >= 12 || !valid(eveningMinute, 59)))) {
-    throw new TypeError("Проверь часы и минуты сводок: утро до 12, вечер после 12 МСК");
-  }
-  return data;
 }
 
 export function capabilities(actions) {

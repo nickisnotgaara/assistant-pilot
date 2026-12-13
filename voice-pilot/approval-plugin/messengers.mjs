@@ -5,23 +5,26 @@ import { join } from "node:path";
 export const messengers = { telegram: "Telegram", whatsapp: "WhatsApp", max: "MAX" };
 
 export async function openPairing(owner, env = process.env, post = fetch) {
-  const origin = env.PILOT_PAIRING_ORIGIN || env.PILOT_WAZZUP_ORIGIN ||
-    readFileSync(join(env.PILOT_WAZZUP_DIR, "origin"), "utf8").trim();
+  const origin = env.PILOT_PAIRING_ORIGIN ||
+    readFileSync(join(env.PILOT_PAIRING_DIR, "origin"), "utf8").trim();
   if (!/^https:\/\/(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(origin) ||
-      (!env.PILOT_PAIRING_ORIGIN && !env.PILOT_WAZZUP_ORIGIN && !origin.endsWith(".trycloudflare.com"))) {
+      (!env.PILOT_PAIRING_ORIGIN && !origin.endsWith(".trycloudflare.com"))) {
     throw Error("Mini App unavailable");
   }
-  const response = await post(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+  return sendKeyboard(owner,
+    "Личные аккаунты Telegram, WhatsApp и MAX. Открой управление, чтобы подключить или сменить аккаунт. Для сканирования QR открой чат на компьютере.",
+    { inline_keyboard: [[{ text: "Управлять аккаунтами", web_app: { url: `${origin}/messengers` } }]] },
+    "https://api.telegram.org", env, post);
+}
+
+export async function sendKeyboard(owner, text, reply_markup, apiRoot = "https://api.telegram.org", env = process.env, post = fetch) {
+  const response = await post(`${apiRoot}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
     method: "POST", signal: AbortSignal.timeout(12000), redirect: "error",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: owner, protect_content: true,
-      text: "Личные аккаунты Telegram, WhatsApp и MAX. Открой управление, чтобы подключить или сменить аккаунт. Для сканирования QR открой чат на компьютере.",
-      reply_markup: { inline_keyboard: [[{ text: "Управлять аккаунтами", web_app: { url: `${origin}/messengers` } }]] },
-    }),
+    body: JSON.stringify({ chat_id: owner, protect_content: true, text, reply_markup }),
   });
   const result = await response.json();
-  if (!response.ok || !result.ok || String(result.result?.chat?.id) !== owner) throw Error("Mini App unavailable");
+  if (!response.ok || !result.ok || String(result.result?.chat?.id) !== owner) throw Error("Telegram keyboard unavailable");
 }
 
 function call(path, request) {

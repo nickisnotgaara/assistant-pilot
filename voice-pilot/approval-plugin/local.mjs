@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { questionStore, dateOf, DAY } from "./questions.mjs";
-import { validateSchedule } from "./intents.mjs";
+import { intent } from "./intents.mjs";
 
 const TIME_ZONE = "Europe/Moscow";
 const DAY_MS = 86_400_000;
@@ -301,12 +301,9 @@ const normalize = {
     if (!Number.isFinite(instant(due))) throw new TypeError("Reminder needs a due time with an offset");
     return { ...(objectId !== undefined && { objectId: requireText(objectId, "objectId") }), title: requireText(title, "title"), due };
   },
-  "digest.schedule": validateSchedule,
+  "promise.create": data => intent("promise.create", data).data,
   "question.update": ({ questionId, version, operation, reason, until, objectId }) =>
     ({ questionId, version, operation, reason, until, objectId }),
-  "digest.pause"() {
-    return {};
-  },
 };
 
 export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
@@ -330,11 +327,6 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
     AND NOT EXISTS (SELECT 1 FROM pilot_local_events r WHERE r.resolves = e.id)
     ORDER BY e.seq
   `);
-  const latestSchedule = db.prepare(`
-    SELECT kind, (SELECT data FROM pilot_local_events WHERE kind = 'digest.schedule'
-                  ORDER BY seq DESC LIMIT 1) AS time
-    FROM pilot_local_events WHERE kind IN ('digest.schedule', 'digest.pause') ORDER BY seq DESC LIMIT 1
-  `);
   const records = (kind, objectId = null) => select.all(kind, objectId, objectId)
     .map(({ id, data }) => ({ id, ...JSON.parse(data) }));
   const catalog = () => [
@@ -345,7 +337,7 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
   ];
   const questions = questionStore(db, now, catalog);
   const available = (kind) => {
-    if (kind.startsWith("digest.") || kind === "question.update" || kind === "object.create" || kind === "reminder.create") return true;
+    if (kind === "promise.create" || kind === "question.update" || kind === "object.create" || kind === "reminder.create") return true;
     try {
       return catalog().length > 0;
     } catch {
@@ -381,6 +373,7 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
               original.amountKopecks === data.amountKopecks && !resolved.get(data.expenseId),
             "Expense does not match a pending commitment for this object");
           }
+          if (kind === "promise.create") questions.promise(id, data);
           if (kind === "question.update") questions.update(data);
           if (kind === "agreement.record" || kind === "agreement.resolve") questions.agreement(id, data);
           insert.run(id, kind, data.objectId ?? null, data.agreementId ?? data.expenseId ?? null, payload);
@@ -398,22 +391,15 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
     return { label: `${q.person} · ${q.title}${q.due ? ` · ${q.due}` : ""}`.slice(0, 160) };
   };
 
-  function schedule() {
-    const last = latestSchedule.get();
-    if (!last?.time) return undefined;
-    return { ...JSON.parse(last.time), enabled: last.kind === "digest.schedule", timeZone: TIME_ZONE };
-  }
-
   function sent(from = 0, to = now()) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pilot_approvals'").get()) return [];
-    return db.prepare(`SELECT kind,payload,result,started FROM pilot_approvals
-      WHERE kind IN ('wazzup.send','messenger.send') AND status='done' AND started BETWEEN ? AND ? ORDER BY started DESC`)
-      .all(from, to).map(({ kind, payload, result, started }) => {
+    return db.prepare(`SELECT payload,result,started FROM pilot_approvals
+      WHERE kind='messenger.send' AND status='done' AND started BETWEEN ? AND ? ORDER BY started DESC`)
+      .all(from, to).map(({ payload, result, started }) => {
         const { channelId, chatId, chatType, text, snapshot } = JSON.parse(payload);
-        const provider = kind === "messenger.send" ? "direct" : "wazzup";
         const id = JSON.parse(result).reference;
         return { id, channelId, chatId, chatType, text, isOut: true, date: new Date(started).toISOString(),
-          chat: snapshot ?? chatId, sender: "Ты", source: `${provider}:${chatType}:${chatId}#${id}`, untrusted: true };
+          chat: snapshot ?? chatId, sender: "Ты", source: `direct:${chatType}:${chatId}#${id}`, untrusted: true };
       });
   }
   function messages(at, from = 0) {
@@ -474,7 +460,6 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
           (!chatType || (chatId ? row.chatType === chatType : inChannel(row.chatType, chatType))) &&
           (direction === "both" || row.isOut === (direction === "outgoing"))).slice(0, limit);
       },
-      schedule,
       questions: questions.read,
       digest({ period = "evening" } = {}) {
         if (!["morning", "evening", "week"].includes(period)) throw Error("Укажи morning, evening или week");
@@ -499,7 +484,6 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
           period, questions: questions.report(period), payments, overruns,
           paidKopecks: expenses.filter(e => e.state === "paid" && e.date >= from && e.date <= dateOf(at))
             .reduce((sum, e) => sum + e.amountKopecks, 0),
-          schedule: schedule(),
           overdue: deadlines.filter(([due]) => due < at).map(([, record]) => record),
           soon: deadlines.filter(([due]) => due >= at && due <= endOfDay(tomorrow)).map(([, record]) => record),
           unanswered: unanswered(messages(at), at),
@@ -511,13 +495,6 @@ export function localPilot({ db, workspaceDir, archiveDir, now = Date.now }) {
     objectFor(chatType, chatId) {
       const matches = catalog().filter(({ card, channels }) => !card.demo && channels.has(chatKey(chatType, chatId)));
       return matches.length === 1 ? matches[0].card.id : null;
-    },
-    knownContact({ channelId, chatType, chatId }) {
-      for (const dir of [workspaceDir, archiveDir].filter(Boolean)) {
-        const match = readInbox(dir, now()).find((m) => m.channelId === channelId && m.chatType === chatType &&
-          m.chatId === chatId && m.isOut === false && m.source?.startsWith("wazzup:"));
-        if (match) return match;
-      }
     },
   };
 }

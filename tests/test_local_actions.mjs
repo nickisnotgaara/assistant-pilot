@@ -58,7 +58,7 @@ test("historic deadlines and Wazzup messages stay separate from current pilot al
   assert.deepEqual(f.open().reads.digest().overdue, []);
 });
 
-test("Telegram via Wazzup never substitutes another channel, old texts or archived unanswered messages", async (t) => {
+test("Telegram never substitutes another channel, old texts or archived unanswered messages", async (t) => {
   const live = fixture(t);
   const archive = fixture(t);
   const message = (chat_type, text, date, is_out = false) => JSON.stringify({
@@ -73,7 +73,6 @@ test("Telegram via Wazzup never substitutes another channel, old texts or archiv
     message("telegram", "new direct", "2026-12-10T17:00:00Z"),
   ].join("\n"));
   const remote = {
-    wazzup: async () => ({ webhookReady: true, items: [] }),
     amo: async () => { throw Error("offline"); },
   };
   const { reads } = overview(live.open().reads, remote, archive.dir, () => NOW);
@@ -82,9 +81,9 @@ test("Telegram via Wazzup never substitutes another channel, old texts or archiv
     assert.deepEqual(response.items.map((m) => m.text), ["new group", "new direct"]);
     assert.doesNotMatch(JSON.stringify(response), /November|wrong channel|old text|outgoing/);
     assert.equal(response.historyComplete, false);
-    assert.deepEqual(response.unavailable, ["amo"]);
+    assert.deepEqual(response.unavailable, []);
   }
-  const status = await reads.wazzup({ chatType: "telegram", limit: 1 });
+  const status = await reads.inbox({ chatType: "telegram", limit: 1 });
   assert.deepEqual(status.items.map((m) => m.text), ["new group"]);
   const empty = await reads.inbox({ chatType: "telegram", start: "2026-12-10T19:00:00Z" });
   assert.deepEqual(empty.items, []);
@@ -199,20 +198,18 @@ test("settling a commitment replaces it instead of counting the same cost twice"
   assert.equal(budget.committedKopecks, 0);
 });
 
-test("Moscow deadlines, open tasks, and approved digest settings", (t) => {
+test("Moscow deadlines and open tasks", (t) => {
   const f = fixture(t);
   const { actions, reads } = f.open();
   const record = (id, due) => actions["agreement.record"].execute({
     objectId: "alpha", who: "Electrician", what: id, due, source: "owner",
   }, id);
   const remind = (id, due) => actions["reminder.create"].execute({ objectId: "beta", title: id, due }, id);
-  assert.equal(reads.schedule(), undefined);
   const initial = reads.digest();
   assert.equal(initial.questions.counts.open, 0);
-  assert.deepEqual([initial.schedule, initial.overdue, initial.soon, initial.unanswered], [undefined, [], [], []]);
+  assert.deepEqual([initial.overdue, initial.soon, initial.unanswered], [[], [], []]);
   assert.throws(() => record("impossible", "2026-02-30"), TypeError);
   assert.throws(() => remind("unspecified time", "2026-12-11"), TypeError);
-  assert.throws(() => actions["digest.schedule"].execute({ hour: 8, minute: 60 }, "bad-schedule"), TypeError);
   record("overdue", "2026-12-09");
   record("today", "2026-12-10");
   record("tomorrow", "2026-12-11");
@@ -228,21 +225,6 @@ test("Moscow deadlines, open tasks, and approved digest settings", (t) => {
   assert.deepEqual(reads.digest().soon.map(({ id }) => id), ["today", "next reminder", "tomorrow"]);
   actions["agreement.resolve"].execute({ objectId: "alpha", agreementId: "overdue", what: "overdue" }, "resolved");
   assert.deepEqual(reads.digest().overdue.map(({ id }) => id), ["missed reminder"]);
-
-  const first = { hour: 8, minute: 15 };
-  const second = { hour: 9, minute: 0 };
-  actions["digest.schedule"].execute(first, "s1");
-  actions["digest.schedule"].execute(second, "s2");
-  actions["digest.schedule"].execute(first, "s1");
-  const enabled = { ...second, enabled: true, timeZone: "Europe/Moscow" };
-  assert.deepEqual(reads.digest().schedule, enabled);
-  actions["digest.pause"].execute({}, "pause");
-  actions["digest.schedule"].execute(second, "s2");
-  assert.deepEqual(f.open().reads.schedule(), { ...enabled, enabled: false });
-  assert.deepEqual(reads.digest().soon.map(({ id }) => id), ["today", "next reminder", "tomorrow"]);
-  actions["digest.schedule"].execute(first, "s3");
-  actions["digest.pause"].execute({}, "pause");
-  assert.deepEqual(reads.schedule(), { ...first, enabled: true, timeZone: "Europe/Moscow" });
 });
 
 test("recent Wazzup messages stay untrusted and object scoping never follows message claims", (t) => {

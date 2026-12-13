@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 
 const active = "'draft','pending','executing','done','uncertain'";
-const repeatable = new Set(["digest.schedule", "digest.pause", "amo.move", "calendar.update", "singularity.update", "drive.move", "drive.zip", "budget.plan", "object.link", "wazzup.connect"]);
+const repeatable = new Set(["amo.move", "calendar.update", "singularity.update", "drive.move", "drive.zip", "budget.plan", "object.link", "drive.file"]);
 
 export class Approvals {
   constructor(db, { now = Date.now, ttlMs = 30 * 60_000 } = {}) {
@@ -70,14 +70,6 @@ export class Approvals {
       SELECT id, preview, expires FROM pilot_approvals
       WHERE owner = ? AND status = 'pending' AND expires > ? ORDER BY expires DESC LIMIT 8
     `).all(owner, this.now());
-  }
-
-  // The Wazzup receiver belongs to the account, not to one person.
-  lastWazzupConnection() {
-    return this.db.prepare(`
-      SELECT id, started FROM pilot_approvals
-      WHERE kind = 'wazzup.connect' AND status = 'done' ORDER BY started DESC LIMIT 1
-    `).get();
   }
 
   async deliverNotice(key, send) {

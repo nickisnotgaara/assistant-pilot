@@ -292,6 +292,14 @@ def test_gateway(state, server):
                     Api.text(number, text)
                 menu = Api.wait(lambda m: "Что проверим" in m.get("text", ""), begin)
                 assert all(n != number for n, _ in Api.plans), f"{text} must not require a model turn"
+                keyboard = menu["reply_markup"]
+                assert keyboard["is_persistent"] and keyboard["resize_keyboard"]
+                assert "Мои обещания" in sum(keyboard["keyboard"], [])
+            Api.text(18, "Мои обещания")
+            Api.wait(lambda m: "Мои обещания: 0" in m.get("text", ""), begin)
+            Api.text(19, "Все разделы")
+            menu = Api.wait(lambda m: m.get("text") == "Выбери раздел:", begin)
+            assert all(n not in (18, 19) for n, _ in Api.plans)
             Api.click(menu, "menu:objects", "read-objects")
             objects = Api.wait(lambda m: "Какой объект открыть" in m.get("text", ""), begin)
             Api.click(objects, "objects", "open-object")
@@ -301,23 +309,6 @@ def test_gateway(state, server):
             Api.click(menu, "report:evening", "evening-digest")
             report = Api.wait(lambda m: "Вечер · МСК" in m.get("text", ""), begin)
             assert "Открытых вопросов: 0" in report["text"] and "Пробелы" in report["text"]
-            begin = len(Api.messages)
-            Api.click(menu, "report:settings", "schedule-settings")
-            settings = Api.wait(lambda m: "Рассылка выключена" in m.get("text", ""), begin)
-            Api.click(settings, "report:enable", "prepare-schedule")
-            schedule = Api.wait(lambda m: "08:30 и 19:00" in m.get("text", ""), begin)
-            begin = len(Api.messages)
-            Api.click(menu, "menu:pending", "retrieve-pending")
-            restored = Api.wait(lambda m: "08:30 и 19:00" in m.get("text", ""), begin)
-            assert restored["reply_markup"] == schedule["reply_markup"]
-            Api.click(restored, "approve", "approve-schedule")
-            Api.wait(lambda m: "Выполнено. Сводки: 08:30 и 19:00 МСК" in m.get("text", ""), begin)
-            Api.click(menu, "report:settings", "read-schedule")
-            enabled = Api.wait(lambda m: m.get("text", "").startswith("Сводки: 08:30 и 19:00 МСК"), begin)
-            Api.click(enabled, "report:pause", "prepare-pause")
-            pause = Api.wait(lambda m: "pflip:approve:" in str(m.get("reply_markup")) and m != restored, begin)
-            Api.click(pause, "approve", "approve-pause")
-            Api.wait(lambda m: "Выполнено. Рассылка выключена" in m.get("text", ""), begin)
 
             for number, (name, (said, read)) in enumerate({
                 "voice-ru": ("ремонт квартир", "Электрик закончил разводку"),

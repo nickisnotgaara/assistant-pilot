@@ -17,25 +17,21 @@ export const questionButton = (q, text = "Открыть вопрос") => ({ te
 export function questionLine(q, names = {}) {
   const prefix = [names[q.objectId], q.person].filter(Boolean).join(" · ");
   const due = q.due ? ` · ${q.late ? "просрочено " : "до "}${shortDate(q.due)}` : "";
-  return `${prefix ? `${clean(prefix, 90)}: ` : ""}${q.title}${due}` +
+  const amount = q.amount ? `${q.amount} ${q.currency} · ` : "";
+  return `${prefix ? `${clean(prefix, 90)}: ` : ""}${amount}${q.title}${due}` +
     (q.check ? " · проверить исполнение" : "") + (q.deferred ? ` · отложено до ${shortDate(q.until)}` : "");
 }
 
 export function coverageLine(coverage, extra) {
   const gaps = [];
-  if (extra?.sources.wazzup && !extra.sources.wazzup.webhookReady) gaps.push("приём Wazzup не подтверждён");
-  if (coverage?.lastInbound && extra?.sources.activity?.items.some(e => !e.matchedInJournal)) {
-    gaps.push("часть входящих amoCRM не удалось сопоставить с журналом");
-  }
   if (coverage) {
     if (!coverage.lastInbound) gaps.push("в журнале пока нет входящих");
     if (coverage.journal?.failed || coverage.journal?.backlog || coverage.journal?.skipped) gaps.push("журнал неполный");
     if (coverage.pending) gaps.push(`ждут разбора: ${coverage.pending}`);
     if (coverage.incomplete) gaps.push(`не полностью прочитано: ${coverage.incomplete}`);
-    if (coverage.mail?.partial.length) gaps.push(`не все письма: ${coverage.mail.partial.join(", ")}`);
   }
   if (extra?.unavailable.length) gaps.push(`нет данных: ${extra.unavailable.join(", ")}`);
-  const partial = extra?.partial.filter(source => source !== "activity");
+  const partial = extra?.partial;
   if (partial?.length) gaps.push(`неполная выборка: ${partial.join(", ")}`);
   return gaps.length ? `Пробелы: ${gaps.join("; ")}.` : "";
 }
@@ -58,10 +54,6 @@ export function formatDigest(now, digest, extra) {
     section(`Ждём от других: ${counts.waiting}`, waiting.slice(0, 3).map(q => questionLine(q, objects)));
   };
   if (period === "morning") decisions();
-  const activity = extra?.sources.activity?.items ?? [];
-  const missing = activity.filter(e => !e.matchedInJournal);
-  if (missing.length) section("amoCRM · есть входящие без текста", missing.slice(0, 3)
-    .map(m => `${shortDate(m.date)} · ${m.chatType} · ${clean(m.contact, 55) || "Контакт не указан"}`));
   const grouped = new Map();
   for (const entry of news) {
     const name = objects[entry.objectId] || entry.person || entry.channel;
@@ -85,11 +77,9 @@ export function formatDigest(now, digest, extra) {
   if (paidKopecks) finance.push(`Оплачено за ${period === "week" ? "неделю" : "сегодня"}: ${rub(paidKopecks)}`);
   for (const e of payments.slice(0, 3)) finance.push(`${objects[e.objectId]} · ${rub(e.amountKopecks)} · ${e.payBy < today ? "срок прошёл" : "до"} ${shortDate(e.payBy)}`);
   section("Деньги", finance);
-  if (!digest.schedule?.mail) {
-    const mail = ["gmail", "mailru"].flatMap(key => (sources?.[key]?.items ?? []).slice(0, 2)
-      .map(m => `${key === "gmail" ? "Gmail" : "Mail.ru"} · ${clean(m.subject || m.sender || "Без темы", 82)}`));
-    section("Входящие за сутки", mail);
-  }
+  const mail = ["gmail", "mailru"].flatMap(key => (sources?.[key]?.items ?? []).slice(0, 2)
+    .map(m => `${key === "gmail" ? "Gmail" : "Mail.ru"} · ${clean(m.subject || m.sender || "Без темы", 82)}`));
+  section("Входящие за сутки", mail);
   const footer = [
     `Новых: ${counts.created} · Закрыто: ${counts.closed}`,
     `Открытых вопросов: ${counts.open} · Старше 3 дней: ${counts.older} · Просрочено: ${counts.late}` +
@@ -101,14 +91,8 @@ export function formatDigest(now, digest, extra) {
   return `${body.length <= max ? body : `${body.slice(0, max)}…`}\n\n${footer}`;
 }
 
-export async function sendNotices({ reads, recipients, now, supplement, attention }) {
-  const schedule = reads.schedule();
-  const [date, time] = msk.format(now).split(" ");
-  const [hour, minute] = time.split(":").map(Number);
-  const minutes = hour * 60 + minute;
-  const evening = schedule?.eveningHour != null && minutes >= schedule.eveningHour * 60 + schedule.eveningMinute;
-  const period = evening || schedule?.hour >= 12 ? "evening" : "morning";
-  const digest = await reads.digest({ period });
+export async function sendNotices({ reads, recipients, attention }) {
+  const digest = await reads.digest();
   // One notice is built once and delivered to every owner; an unreachable chat must not block the others.
   async function deliver(key, build) {
     let message;
@@ -125,21 +109,9 @@ export async function sendNotices({ reads, recipients, now, supplement, attentio
     await deliver(`reminder:${reminder.id}`, () => [`${heading}\n• ${reminder.title} · ${reminder.due}`]);
     if (++sent >= 8) break;
   }
-  for (const q of attention?.(schedule?.enabled && schedule.alerts) ?? []) {
-    const wake = q.until;
+  for (const q of attention?.() ?? []) {
     await deliver(`attention:${q.id}:${q.due ?? ""}:${q.until ?? ""}`, () => [
-      `${wake ? "Вернуться к вопросу" : "Срочно"} · ${questionLine(q, digest.questions.objects)}`, [[questionButton(q)]]]);
+      `Вернуться к вопросу · ${questionLine(q, digest.questions.objects)}`, [[questionButton(q)]]]);
     if (++sent >= 4) break;
-  }
-  if (!schedule?.enabled) return;
-  if (minutes >= schedule.hour * 60 + schedule.minute && (period === "evening" || hour < 12)) {
-    await deliver(`digest:${date}:${period}`, async () => {
-      const extra = await supplement?.(period);
-      return [formatDigest(now, await reads.digest({ period }), extra), reviewButtons];
-    });
-  }
-  if (schedule.weekly && hour >= 19 && new Date(`${date}T00:00:00Z`).getUTCDay() === 0) {
-    await deliver(`digest:${date}:week`, async () => [formatDigest(now, await reads.digest({ period: "week" }),
-      await supplement?.("week")), reviewButtons]);
   }
 }

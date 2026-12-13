@@ -6,7 +6,6 @@ import { messengers } from "./messengers.mjs";
 
 const prefix = "pflip";
 const channels = Object.entries(messengers).map(([key, text]) => ({ text, callback_data: `${prefix}:inbox:${key}` }));
-const reconnect = [{ text: "Настроить приём Wazzup", callback_data: `${prefix}:menu:receiver` }];
 const moscow = new Intl.DateTimeFormat("ru-RU", {
   timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
 });
@@ -16,8 +15,7 @@ const menuButtons = [
   [{ text: "Утро", callback_data: "pflip:report:morning" }, { text: "Вечер", callback_data: "pflip:report:evening" },
     { text: "Неделя", callback_data: "pflip:report:week" }],
   ...reviewButtons,
-  [{ text: "Мои обещания", callback_data: "pflip:list:promises:0" },
-    { text: "Расписание сводок", callback_data: "pflip:report:settings" }],
+  [{ text: "Мои обещания", callback_data: "pflip:list:promises:0" }],
   channels,
   [{ text: "Что по объекту?", callback_data: `${prefix}:menu:objects` },
     { text: "На подтверждение", callback_data: `${prefix}:menu:pending` }],
@@ -34,21 +32,13 @@ const approvalButtons = id => [[
   { text: "Пропустить", callback_data: `${prefix}:skip:${id}` },
 ]];
 const money = value => Number.isSafeInteger(value) ? `${(value / 100).toLocaleString("ru-RU")} ₽` : "нет данных";
-function scheduleStatus(current) {
-  if (!current?.enabled) return "Рассылка выключена.";
-  const hm = (h, m) => `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-  const evening = current.eveningHour == null ? "" : ` и ${hm(current.eveningHour, current.eveningMinute)}`;
-  return `Сводки: ${hm(current.hour, current.minute)}${evening} МСК.`;
-}
 const escape = (text) => String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 const shown = (result) => ({ content: [{ type: "text", text: JSON.stringify(result ?? null) }] });
 
-function recentMessages(channel, { items, crmEvents, unavailable, addressChanged, webhookReady, direct }) {
+function recentMessages(channel, { items, unavailable, direct }) {
   const lines = [`${messengers[channel]} · входящие за 7 дней · МСК`];
   if (direct) lines.push("Личные сообщения поступают напрямую.");
-  else if (addressChanged) lines.push("Адрес приёма изменился. Новые тексты пока не поступают.");
-  else if (!webhookReady) lines.push("Приём новых текстов не подтверждён.");
-  const recent = crmEvents.filter(event => !event.matchedInJournal);
+  else lines.push("Для новых сообщений подключи аккаунт и включи приём в «Мессенджерах».");
   if (items.length) {
     lines.push("Журнал сообщений:");
     for (const message of items.slice(0, 5)) {
@@ -56,15 +46,8 @@ function recentMessages(channel, { items, crmEvents, unavailable, addressChanged
       lines.push(`${stamp(message.date)} · ${message.sender || message.chat}: ${text || "[вложение]"}`);
     }
   }
-  if (recent.length) {
-    lines.push("amoCRM · без текста:");
-    for (const event of recent.slice(0, Math.max(2, 5 - items.length))) {
-      lines.push(`${stamp(event.date)} · ${event.contact || "Контакт не указан"}${event.url ? `\n${event.url}` : ""}`);
-    }
-  }
-  if (unavailable.includes("amo")) lines.push("amoCRM не ответила.");
   if (unavailable.includes("journal")) lines.push("Журнал недоступен.");
-  if (!items.length && !recent.length) lines.push("В доступных данных входящих не вижу. История неполная.");
+  if (!items.length) lines.push("В доступных данных входящих не вижу. История неполная.");
   return lines.join("\n");
 }
 
@@ -73,15 +56,23 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
   const ownDm = (ctx) => ctx.channel === "telegram" && ctx.auth?.isAuthorizedSender === true &&
     ctx.isGroup === false && ctx.accountId === "default" && ctx.senderId === owner &&
     ctx.conversationId === owner && ctx.callback?.chatId === owner;
+  const sections = pair ? [...menuButtons, [{ text: "Мессенджеры", callback_data: "pflip:accounts" }]] : menuButtons;
+  const keyboard = [
+    ["Мои обещания", "Что по объекту?"],
+    ["Почта", "Google Диск", "Планы"],
+    ["Telegram", "MAX", "WhatsApp"],
+    ["На подтверждение", ...(pair ? ["Мессенджеры"] : [])],
+    ["Все разделы"],
+  ];
   const pilotViews = {
     ...reads,
     capabilities: () => capabilities(actions),
     pending: () => approvals.pending(owner).map(row => row.preview),
     menu: async () => {
       const lines = ["Что проверим? Можно написать или сказать голосом."];
-      if (reads.schedule) lines.push(scheduleStatus(await reads.schedule()));
       if (approvals.pending(owner).length) lines.push("Есть карточки на согласование. Нажми «На подтверждение».");
-      await send(lines.join("\n"), pair ? [...menuButtons, [{ text: "Мессенджеры", callback_data: "pflip:accounts" }]] : menuButtons);
+      await send(lines.join("\n"), { keyboard, resize_keyboard: true, is_persistent: true,
+        input_field_placeholder: "Напиши или выбери раздел" });
       return { sent: true };
     },
   };
@@ -89,24 +80,10 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
   async function read(view, details = {}) {
     if (!Object.hasOwn(pilotViews, view)) throw Error("Unknown view");
     const result = await pilotViews[view](details);
-    if (view === "inbox" || view === "wazzup") {
-      const connection = approvals.lastWazzupConnection();
-      if (connection) result.lastConnectionAt = new Date(connection.started).toISOString();
-    }
     return shown(result);
   }
 
   const deliver = (key, sendNotice) => approvals.deliverNotice(`${owner}:${key}`, sendNotice);
-
-  async function checkReceiver() {
-    const connection = approvals.lastWazzupConnection();
-    if (!connection || !actions["wazzup.connect"]?.available()) return;
-    const status = await reads.wazzup();
-    if (!status.addressChanged) return;
-    await deliver(`wazzup:address:${connection.id}`, () =>
-      send("У Wazzup сменился адрес приёма. Тексты новых сообщений не доходят. Нажми «Настроить приём Wazzup» и подтверди новый адрес. Входящие по данным amoCRM можно посмотреть кнопками ниже.",
-        [reconnect, channels]));
-  }
 
   function verifyReply(data) {
     if (!data.questionId) return;
@@ -124,7 +101,7 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       : undefined;
     if (details?.objectId && reads.objects && !verified) throw Error("Unknown object");
     const { data } = intent(kind, details);
-    if (kind === "wazzup.send" || kind === "messenger.send") verifyReply(data);
+    if (kind === "messenger.send") verifyReply(data);
     const check = await actions[kind].prepare?.(data);
     const { preview } = intent(kind, details, { object: verified?.address || verified?.name, target: check?.label });
     if (check?.snapshot) data.snapshot = check.snapshot;
@@ -142,21 +119,6 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
   }
 
   async function report(action) {
-    if (action === "settings") {
-      const current = await reads.schedule();
-      await send(`${scheduleStatus(current)}\nДля другого времени напиши, например: «Сводки в 9 и 20 МСК».`, [
-        [{ text: "Настроить 08:30 и 19:00", callback_data: "pflip:report:enable" }],
-        ...(current?.enabled ? [[{ text: "Приостановить", callback_data: "pflip:report:pause" }]] : []),
-      ]);
-      return;
-    }
-    if (action === "enable" || action === "pause") {
-      const result = action === "enable" ? await propose("digest.schedule", {
-        hour: 8, minute: 30, eveningHour: 19, eveningMinute: 0, weekly: true, mail: true, alerts: true,
-      }) : await propose("digest.pause", {});
-      if (JSON.parse(result.content[0].text).repeated) await showPending();
-      return;
-    }
     const period = action === "sources" ? "week" : action;
     const digest = await reads.digest({ period });
     if (action !== "sources") return send(formatDigest(now(), digest, digest), reviewButtons);
@@ -166,9 +128,6 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       lines.push(`${stamp(row.at)} · ${row.channel} · ${clean(row.person, 50)}\n${row.summary}\n${row.source}`);
     }
     if (!news.length) lines.push("В разобранных сообщениях за неделю нет обновлений по делам.");
-    for (const e of digest.sources.activity?.items ?? []) {
-      lines.push(`${stamp(e.date)} · ${e.chatType} · ${e.contact || "Контакт не указан"} · amoCRM, без текста\n${e.url || ""}`);
-    }
     lines.push(coverageLine(coverage, digest), "Цитаты и историю сроков можно открыть в карточке вопроса.");
     return send(lines.filter(Boolean).join("\n\n").slice(0, 3800), [channels, reviewButtons[1]]);
   }
@@ -180,6 +139,10 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       promises: "Мои обещания", closed: "Закрытые вопросы" }[filter];
     const lines = [`${heading}: ${result.total} · МСК`];
     const buttons = [];
+    if (filter === "promises") {
+      buttons.push([{ text: "Добавить обещание", callback_data: "pflip:menu:promise" }]);
+      if (!result.total) lines.push("Напиши, кому и что обещал. Например: «Я должен Ивану 50 USD за доставку».");
+    }
     for (const [i, q] of result.items.entries()) {
       lines.push(`${i + 1}. ${categories[q.kind]} · ${questionLine(q, names)}`);
       buttons.push([questionButton(q, `${i + 1}. ${clean(q.person, 32)} · ${clean(q.title, 25)}`)]);
@@ -189,7 +152,7 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
     if (result.nextOffset) pages.push({ text: "Дальше", callback_data: `pflip:list:${filter}:${result.nextOffset}` });
     if (pages.length) buttons.push(pages);
     if (result.items.length) lines.push("Можно голосом: «По первому запроси детали, второй решён по телефону».");
-    lines.push(coverageLine(result.coverage));
+    if (filter !== "promises") lines.push(coverageLine(result.coverage));
     await send(lines.filter(Boolean).join("\n\n"), [...buttons, reviewButtons[0], [
       { text: "Открытые", callback_data: "pflip:list:all:0" }, { text: "Закрытые", callback_data: "pflip:list:closed:0" },
     ]]);
@@ -248,7 +211,16 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
 
   async function shortcut(action, objectKey) {
     if (action === "home") return pilotViews.menu();
+    if (action === "promise") return send("Кому и что ты обещал? Для долга укажи сумму и валюту. Срок — если есть.", [back]);
     if (action === "pending") return showPending(objectKey);
+    if (action === "file") {
+      const { items } = await reads.drive({ folderId: "root" });
+      const file = items.find(item => keyOf(item.id, item.name) === objectKey);
+      if (!file) return send("Файл изменился. Открой Google Диск заново.", [back]);
+      const result = await propose("drive.file", { fileId: file.id });
+      if (JSON.parse(result.content[0].text).repeated) await showPending();
+      return;
+    }
     if (action === "urgent") return report(msk.format(now()).slice(11, 13) < "12" ? "morning" : "evening");
     const lines = [];
     const buttons = [];
@@ -303,20 +275,36 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       const page = drive ? await reads.drive({ folderId: "root" }) : await reads.amo();
       lines.push(drive ? "Google Диск · в корне" : "amoCRM · сделки");
       for (const item of page.items.slice(0, 10)) lines.push(`• ${clean(drive ? item.name : item.title, 130) || "Без названия"}`);
+      if (drive && actions["drive.file"]?.available()) {
+        for (const item of page.items.slice(0, 10)) {
+          if (!item.id || item.mimeType === "application/vnd.google-apps.folder") continue;
+          buttons.push([{ text: `Скачать · ${clean(item.name, 45)}`, callback_data: `pflip:file:${keyOf(item.id, item.name)}` }]);
+        }
+      }
       if (!page.items.length) lines.push("В доступной выборке записей нет.");
       lines.push(drive ? "Назови файл или папку для поиска по Диску." : "Назови сделку или адрес для подробностей.");
     }
     await send(lines.filter(Boolean).join("\n").slice(0, 3800), [...buttons, back]);
   }
 
-  async function callback(ctx) {
-    if (!ownDm(ctx)) return { handled: true };
-    const payload = ctx.callback.payload;
+  async function command(text) {
+    if (!text) return false;
+    if (/^(?:\/(?:start|menu)|(?:открой |покажи )?(?:главное )?меню)[.!]?$/iu.test(text)) await pilotViews.menu();
+    else if (text === "Все разделы") await send("Выбери раздел:", sections);
+    else {
+      const button = sections.flat().find(b => b.text === text);
+      if (!button) return false;
+      await navigate(button.callback_data.slice(prefix.length + 1));
+    }
+    return true;
+  }
+
+  async function navigate(payload) {
     if (payload === "accounts") {
       await accounts();
       return { handled: true };
     }
-    const digest = /^report:(morning|evening|week|sources|settings|enable|pause)$/.exec(payload);
+    const digest = /^report:(morning|evening|week|sources)$/.exec(payload);
     const list = /^list:(mine|waiting|all|closed|promises):(\d{1,6})$/.exec(payload);
     const card = /^q:(view|resolve|snooze|reopen|draft|assign):([a-f0-9]{24}):(\d+)$/.exec(payload);
     if (digest || list || card) {
@@ -327,14 +315,14 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       } catch { await send("Не удалось обновить сводку или вопрос. Открой список заново.", reviewButtons); }
       return { handled: true };
     }
-    const channel = /^inbox:(telegram|whatsapp|max)$/.exec(ctx.callback.payload)?.[1];
+    const channel = /^inbox:(telegram|whatsapp|max)$/.exec(payload)?.[1];
     if (channel) {
       const result = await reads.inbox({ chatType: channel, days: 7, limit: 5 });
-      await send(recentMessages(channel, result), result.addressChanged ? [reconnect, channels] : [channels]);
+      await send(recentMessages(channel, result), [channels]);
       return { handled: true };
     }
-    const selected = /^(objects|pending):([a-f0-9]{24,32})$/.exec(payload);
-    const menu = /^menu:(home|urgent|objects|pending|mail|agenda|finance|connections|receiver|drive|amo)$/.exec(payload) ?? selected;
+    const selected = /^(objects|pending|file):([a-f0-9]{24,32})$/.exec(payload);
+    const menu = /^menu:(home|urgent|objects|pending|mail|agenda|finance|connections|promise|drive|amo)$/.exec(payload) ?? selected;
     if (menu) {
       if (menu[1] === "connections") {
         const report = await reads.connections();
@@ -343,45 +331,28 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
           lines.push(`Личный ${messengers[chatType]}: ${!online ? "нет связи" : inbox ? "подключён, приём включён" : "контакты и отправка"}`);
         }
         if (report.unavailable.length) lines.push(`Нет ответа: ${report.unavailable.join(", ")}`);
-        if (report.wazzup) {
-          lines.push(report.wazzup.addressChanged ? "У Wazzup старый адрес приёма."
-            : report.wazzup.webhookReady ? "Wazzup: адрес приёма проверен." : "Wazzup: приём не подтверждён.");
-          lines.push(report.lastInbound ? `Последнее входящее в журнале: ${stamp(report.lastInbound)} МСК.`
-            : "В текущем журнале входящих пока нет. История чатов неполная.");
-          const disabled = report.wazzup.items.filter((x) => x.state !== "active");
-          if (disabled.length) lines.push(`Каналы неактивны: ${disabled.map((x) => x.transport).join(", ")}`);
-        }
-        await send(lines.join("\n"), report.wazzup?.receiverReady && report.wazzup.webhookReady === false
-          ? [reconnect, channels] : [channels]);
-        return { handled: true };
-      }
-      if (menu[1] === "receiver") {
-        try {
-          if ((await reads.wazzup()).webhookReady) {
-            await send("Актуальный адрес Wazzup уже подключён.", [channels]);
-            return { handled: true };
-          }
-          const result = await propose("wazzup.connect", {});
-          if (JSON.parse(result.content[0].text).repeated) await send("Карточка уже отправлена. Проверь «На подтверждение».");
-        } catch { await send("Пока не удалось проверить приёмник Wazzup. Адрес не изменён."); }
+        await send(lines.join("\n"), [channels]);
         return { handled: true };
       }
       try { await shortcut(menu[1], menu[2]); }
       catch { await send("Не удалось открыть раздел. Проверь подключения или повтори запрос.", [back]); }
       return { handled: true };
     }
+  }
+
+  async function callback(ctx) {
+    if (!ownDm(ctx)) return { handled: true };
     const match = /^(approve|edit|skip):([0-9a-f]{32})$/.exec(ctx.callback.payload);
-    if (!match) return { handled: true };
+    if (!match) return await navigate(ctx.callback.payload) ?? { handled: true };
     const [, choice, id] = match;
-    let archive, scheduleChanged;
+    let archive;
     const decision = approvals.decide({ owner, id, choice }, async (kind, data, actionId) => {
       if (!Object.hasOwn(actions, kind) || !actions[kind].available()) {
         throw Object.assign(Error("Action unavailable"), { code: "STALE" });
       }
       if (kind === "drive.zip") archive = data.title;
-      scheduleChanged = kind === "digest.schedule" || kind === "digest.pause";
-      if (kind === "wazzup.send" || kind === "messenger.send") verifyReply(data);
-      return actions[kind].execute(data, actionId);
+      if (kind === "messenger.send") verifyReply(data);
+      return actions[kind].execute(data, actionId, owner);
     });
     if (archive && background) {
       background(decision.then((outcome) => {
@@ -411,10 +382,6 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
       text = outcome.result.parts ? `Выполнено. Частей архива отправлено: ${outcome.result.parts}.`
         : /^[0-9a-f]{32}$/.test(outcome.result.reference) || link ? "Выполнено." : `Выполнено · ${outcome.result.reference}`;
       if (typeof link === "string" && /^https:\/\/[^ \r\n]+$/.test(link)) text += `\n${link}`;
-      if (outcome.result.reference === "wazzup-inbox") {
-        text = "Выполнено. Wazzup подтвердил адрес для новых сообщений. Пропущенные тексты автоматически не загрузятся.";
-      }
-      if (scheduleChanged) text = `Выполнено. ${scheduleStatus(await reads.schedule())}`;
     }
     if (["expired", "cancelled", "stale", "uncertain", "done"].includes(outcome.status)) {
       try { await ctx.respond.clearButtons(); } catch {}
@@ -429,5 +396,5 @@ export function pilotChat({ db, owner, actions, reads, send, background, now = D
     catch { await send("Не удалось открыть управление аккаунтами. Проверь доступность мини-приложения и попробуй снова."); }
   }
 
-  return { read, propose, callback, checkReceiver, deliver, accounts };
+  return { read, propose, callback, command, deliver, accounts };
 }

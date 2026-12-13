@@ -35,14 +35,11 @@ try {
   console.log("Чтение:", status.readable.join(", "));
   console.log("Нет ответа:", status.unavailable.join(", ") || "—");
   if (status.unavailable.length) process.exitCode = 1;
-  console.log("Wazzup:", status.wazzup?.items.map((x) => `${x.transport}:${x.state}`).join(", "),
-    "приёмник:", status.wazzup?.receiverReady, "адрес проверен:", status.wazzup?.webhookReady,
-    "адрес сменился:", status.wazzup?.addressChanged, "последнее входящее в журнале:", status.lastInbound ?? "—");
   for (const chatType of ["telegram", "whatsapp", "max"]) {
     const page = await read("inbox", { chatType, limit: 5 });
     console.log(chatType, "последнее в журнале:", page.items[0]?.date ?? "—",
-      "событие amoCRM:", page.crmEvents[0]?.date ?? "—", "недоступно:", page.unavailable.join(", ") || "—");
-    if (page.crmEvents.some((event) => event.chatType !== chatType || event.isOut)) throw Error("Wrong channel or direction");
+      "недоступно:", page.unavailable.join(", ") || "—");
+    if (page.items.some(m => m.isOut)) throw Error("Wrong direction");
   }
   const objects = await read("objects");
   console.log("Карточки:", objects.length, "демо:", objects.filter((x) => x.demo).length);
@@ -57,7 +54,6 @@ try {
     caps.filter((x) => !x.enabled).map((x) => x.kind).join(", "));
   const digest = await read("digest");
   console.log("Сводка:", Object.keys(digest.sources).join(", "), "неполные выборки:", digest.partial.join(", "));
-  console.log("Расписание:", digest.schedule?.enabled ? "включено" : "выключено");
   console.log("Открытые вопросы:", digest.questions.counts.open, "ждут разбора:", digest.questions.coverage.pending,
     "ждут подтверждения:", (await read("pending")).length);
 } finally {

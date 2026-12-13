@@ -59,12 +59,21 @@ export function questionStore(db, now, catalog) {
     else if (operation === "assign") {
       if (q.objectId) stale();
       q.objectId = objectId;
-      save(`object:${q.thread}`, objectId);
+      if (q.thread) save(`object:${q.thread}`, objectId);
     }
     else if (operation !== "snooze") stale();
     q.until = until ?? null;
     store(q, { at, operation, reason, until, objectId, source: "owner" });
   }
+  function promise(id, { direction, person, title, due, amount, currency }) {
+    const at = now();
+    const kind = direction === "mine" ? "promise" : "waiting";
+    store({
+      id: keyOf("promise", id), kind, person, title, due, amount, currency,
+      createdAt: at, version: 0, history: [],
+    }, { at, operation: "record", source: "owner", quote: title, due });
+  }
+
   function agreement(id, data) {
     const at = now();
     if (data.agreementId) {
@@ -76,7 +85,7 @@ export function questionStore(db, now, catalog) {
       return;
     }
     const matches = list().filter(q => !q.agreementId && q.objectId === data.objectId &&
-      q.history.some(e => e.source === data.source && /^(wazzup|direct):/.test(e.source)));
+      q.history.some(e => e.source === data.source && e.source?.startsWith("direct:")));
     const q = matches.length === 1 ? matches[0] : {
       id: keyOf("agreement", id), kind: "waiting", objectId: data.objectId, createdAt: at, version: 0, history: [],
     };
@@ -188,8 +197,8 @@ export function questionStore(db, now, catalog) {
         +b.late - +a.late || +b.mine - +a.mine || deadline(a.due) - deadline(b.due) || a.createdAt - b.createdAt);
     const info = db.prepare(`SELECT count(*) FILTER (WHERE retry IS NOT NULL) pending,
       count(*) FILTER (WHERE incomplete=1 AND at>=?) incomplete,
-      max(at) FILTER (WHERE channel NOT IN ('gmail','mailru') AND json_extract(data,'$.out')=0) lastInbound
-      FROM pilot_messages`).get(from);
+      max(at) FILTER (WHERE json_extract(data,'$.out')=0) lastInbound
+      FROM pilot_messages WHERE json_extract(data,'$.source') LIKE 'direct:%'`).get(from);
     const counts = {
       open: rows.length, mine: rows.filter(filters.mine).length, waiting: rows.filter(filters.waiting).length,
       deferred: rows.filter(q => q.deferred).length, older: rows.filter(q => at - q.createdAt > 3 * DAY).length,
@@ -199,7 +208,7 @@ export function questionStore(db, now, catalog) {
     return {
       counts, total: selected.length, items: selected.slice(offset, offset + limit),
       ...(offset + limit < selected.length && { nextOffset: offset + limit }),
-      coverage: { ...info, journal: state("journalHealth"), mail: state("mailHealth"), historyComplete: false },
+      coverage: { ...info, journal: state("journalHealth"), historyComplete: false },
     };
   }
   function report(period) {
@@ -207,21 +216,16 @@ export function questionStore(db, now, catalog) {
     const from = startOf(at, period);
     const news = db.prepare(`SELECT at,summary,channel,json_extract(data,'$.objectId') objectId,
       json_extract(data,'$.person') person,json_extract(data,'$.source') source
-      FROM pilot_messages WHERE summary!='' AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 30`).all(from, at);
+      FROM pilot_messages WHERE summary!='' AND json_extract(data,'$.source') LIKE 'direct:%' AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 30`).all(from, at);
     const changes = [...list(), ...list(true)].flatMap(q => q.history.filter(e => e.at >= from && e.previousDue && e.due !== e.previousDue)
       .map(e => ({ objectId: q.objectId, person: q.person, title: q.title, from: e.previousDue, to: e.due })));
     return { ...read({ period, limit: 30 }), news, changes, objects: Object.fromEntries(catalog().map(({ card }) => [card.id, card.name])) };
   }
-  function attention(alerts) {
+  function attention() {
     const at = now();
-    return list().filter(q => {
-      if (q.until) return Date.parse(q.until) <= at;
-      const left = deadline(q.due) - at;
-      return alerts && ((q.urgent && at - q.createdAt < 4 * 3600000) ||
-        (own(q) && q.due?.length > 10 && left > 0 && left <= 2 * 3600000));
-    }).map(q => publicRow(q));
+    return list().filter(q => q.until && Date.parse(q.until) <= at).map(q => publicRow(q));
   }
-  return { current, update, agreement, process, read, report, save, state, attention };
+  return { current, update, agreement, promise, process, read, report, save, state, attention };
 }
 
 function verify(response, m, allowed) {

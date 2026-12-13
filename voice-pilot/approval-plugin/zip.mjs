@@ -16,11 +16,11 @@ const validId = (id) => typeof id === "string" && /^[A-Za-z0-9_][\w-]{0,255}$/.t
 const safeName = (name) => typeof name === "string" && !/[/\\\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(name)
   && name.trim() && ![".", ".."].includes(name) && Buffer.byteLength(name) < 245;
 
-export async function telegramDocument(owner, path, caption) {
+export async function telegramDocument(owner, path, caption, type = "application/zip") {
   const form = new FormData();
   form.set("chat_id", owner);
   form.set("caption", caption);
-  form.set("document", await openAsBlob(path, { type: "application/zip" }), basename(path));
+  form.set("document", await openAsBlob(path, { type }), basename(path));
   const response = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendDocument`, {
     method: "POST", body: form, signal: AbortSignal.timeout(120_000), redirect: "error",
   });
@@ -28,6 +28,51 @@ export async function telegramDocument(owner, path, caption) {
   if (!response.ok || !ok || String(result?.chat?.id) !== owner || !result.document?.file_id ||
       !Number.isSafeInteger(result.message_id)) throw Error("Telegram не подтвердил документ");
   return String(result.message_id);
+}
+
+export function driveFile({ enabled, run, sendFile }) {
+  const available = () => enabled && typeof sendFile === "function";
+  async function inspect(fileId) {
+    if (!validId(fileId)) throw Error("Проверь ID файла");
+    const { file } = await run(["get", "--fields=id,name,mimeType,trashed,size,version,modifiedTime", "--", fileId]);
+    if (file?.id !== fileId || file.trashed !== false || !safeName(file.name) ||
+        !file.mimeType || (!file.version && !file.modifiedTime)) throw Error("Найди файл заново");
+    const format = file.mimeType.startsWith(native) && formats.get(file.mimeType.slice(native.length));
+    if (file.mimeType.startsWith(native) && !format) throw Error("Выбери отдельный файл поддерживаемого формата");
+    const size = Number(file.size);
+    if (!format && (!Number.isSafeInteger(size) || size <= 0 || size > partSize)) throw Error("Нужен непустой файл до 48 МБ");
+    const name = format && !file.name.toLowerCase().endsWith(`.${format}`) ? `${file.name}.${format}` : file.name;
+    const snapshot = createHash("sha256").update(JSON.stringify([fileId, file.name, file.mimeType, file.version, file.modifiedTime, size])).digest("hex");
+    return { name, size, format, type: format ? "application/octet-stream" : file.mimeType, snapshot };
+  }
+  return {
+    available,
+    async prepare({ fileId }) {
+      const { name, snapshot } = await inspect(fileId);
+      return { label: name, snapshot };
+    },
+    async execute({ fileId, snapshot }, _id, recipient) {
+      if (!available()) throw Error("Drive file is not configured");
+      const temp = await mkdtemp(join(tmpdir(), "pilot-file-"));
+      let sending = false;
+      try {
+        const file = await inspect(fileId);
+        if (!recipient || file.snapshot !== snapshot) throw Error("Файл изменился");
+        const path = join(temp, file.name);
+        await run(["download", fileId, `--out=${path}`, ...(file.format ? [`--format=${file.format}`] : [])]);
+        const { size } = await stat(path);
+        if (!size || size > partSize || (!file.format && size !== file.size) ||
+            (await inspect(fileId)).snapshot !== snapshot) throw Error("Файл изменился");
+        sending = true;
+        return { reference: await sendFile(path, file.name, recipient, file.type) };
+      } catch (error) {
+        if (sending) throw error;
+        throw Object.assign(Error("Файл не отправлен"), { code: "STALE" });
+      } finally {
+        await rm(temp, { recursive: true, force: true });
+      }
+    },
+  };
 }
 
 export function driveZip({ enabled, run, sendFile, exportSheet }) {
@@ -75,9 +120,9 @@ export function driveZip({ enabled, run, sendFile, exportSheet }) {
     available,
     async prepare(data) {
       const { digest, count, bytes } = await inventory(data);
-      return { snapshot: digest, label: `Личный чат владельца · ${count} файлов · ${(bytes / 1e6).toFixed(1)} МБ до экспорта. ZIP свыше 48 МБ — до 4 частей.` };
+      return { snapshot: digest, label: `Этот чат Telegram · ${count} файлов · ${(bytes / 1e6).toFixed(1)} МБ до экспорта. ZIP свыше 48 МБ — до 4 частей.` };
     },
-    async execute(data) {
+    async execute(data, _id, recipient) {
       if (!available()) throw Error("Drive ZIP is not configured");
       const temp = await mkdtemp(join(tmpdir(), "pilot-zip-"));
       let sending = false;
@@ -111,7 +156,7 @@ export function driveZip({ enabled, run, sendFile, exportSheet }) {
           const file = parts === 1 ? archive : `${archive}.${String(i).padStart(3, "0")}`;
           const instructions = parts === 1 ? "" : ` · часть ${i}/${parts}. Скачай все части в одну папку и открой .001 через 7-Zip.`;
           sending = true;
-          const messageId = await sendFile(file, `${data.title} · ${count} файлов${instructions}`);
+          const messageId = await sendFile(file, `${data.title} · ${count} файлов${instructions}`, recipient);
           if (!messageId) throw Error("Нет подтверждения Telegram");
           receipts.push(messageId);
         }

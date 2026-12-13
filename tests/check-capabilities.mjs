@@ -18,15 +18,12 @@ const START = "2033-04-07T11:05:00+03:00";
 const END = "2033-04-07T11:35:00+03:00";
 const OLD_START = "2033-04-06T09:00:00+03:00";
 const OLD_END = "2033-04-06T09:30:00+03:00";
-const ROUTE = { channelId: "3d1bac14-e89b-4a64-b4a2-c32b666af83d", chatType: "telegroup", chatId: "150034" };
 const env = {
   SINGULARITY_TOKEN: "singularity-test",
   GOOGLE_ACCESS_TOKEN: "google-test",
   AMOCRM_SUBDOMAIN: "pilot-test",
   AMOCRM_ACCESS_TOKEN: "amo-test",
   AMOCRM_ALLOWED_ROUTES: JSON.stringify([{ pipelineId: 10, statusId: 20 }, { pipelineId: 10, statusId: 21 }]),
-  WAZZUP_API_KEY: "wazzup-test",
-  WAZZUP_ALLOWED_ROUTES: JSON.stringify([ROUTE]),
 };
 
 const pipelines = { _embedded: { pipelines: [{ id: 10, is_archive: false, _embedded: { statuses: [
@@ -39,8 +36,6 @@ const task = { id: "T-task", title: "Call", checked: 0, start: OLD_START };
 
 const services = {
   "GET /v2/task": { items: [task] },
-  "GET /v3/channels": [{ channelId: ROUTE.channelId, transport: "tgapi", state: "active" }],
-  "GET /healthz": { ok: true },
   "POST /v2/task": ({ body }) => ({ id: "T-task", title: body.title, projectId: body.projectId, start: body.start, useTime: true }),
   "GET /v2/task/T-task": task,
   "PATCH /v2/task/T-task": ({ body }) => ({ ...task, ...body }),
@@ -56,7 +51,6 @@ const services = {
   "GET /api/v4/leads/123": lead,
   "PATCH /api/v4/leads/123": { id: 123 },
   "POST /api/v4/leads/123/notes": { _embedded: { notes: [{ id: 456, entity_id: 123 }] } },
-  "POST /v3/message": ({ body }) => Response.json({ messageId: "message-1", chatId: body.chatId }, { status: 201 }),
   "GET /gmail/v1/users/me/messages": { messages: [{ id: "mail-1", threadId: "thread-1" }] },
   "POST /gmail/v1/users/me/messages/mail-1/modify": { id: "mail-1", labelIds: ["IMPORTANT"] },
   "GET /drive/v3/files": { files: [file] },
@@ -67,13 +61,10 @@ const services = {
 
 function fakeServices() {
   const calls = [];
-  let hook = { webhooksUri: "https://old.example.test/webhook", subscriptions: { messagesAndStatuses: true } };
   const fetch = async (url, init = {}) => {
     const key = `${init.method ?? "GET"} ${new URL(url).pathname}`;
     const body = init.body === undefined ? undefined : JSON.parse(init.body);
     calls.push({ key, body, headers: new Headers(init.headers) });
-    if (key === "PATCH /v3/webhooks") hook = body;
-    if (key.endsWith(" /v3/webhooks")) return Response.json(hook);
     const answer = services[key];
     if (answer === undefined) return Response.json({ error: `unexpected ${key}` }, { status: 404 });
     const value = typeof answer === "function" ? answer({ body }) : answer;
@@ -85,13 +76,11 @@ function fakeServices() {
 const workspace = mkdtempSync(join(tmpdir(), "pilot-capabilities-"));
 const direct = personalMessengers(workspace);
 const recipient = { channelId: "direct:telegram:11", chatType: "telegram", chatId: "42" };
-env.PILOT_WAZZUP_DIR = workspace;
-writeFileSync(join(workspace, "origin"), "https://pilot-offline.trycloudflare.com");
-writeFileSync(join(workspace, "receiver.json"), JSON.stringify({ wazzup: { webhook_secret: "a".repeat(64) } }));
 const bin = join(workspace, "gog");
 writeFileSync(bin, `#!/bin/sh
 case "$*" in
   *"gmail send --to=owner@example.test --subject=Test --body=Hi") echo '{"messageId":"sent-mail"}';;
+  *"drive get --fields="*" -- file1") echo '{"file":{"id":"file1","name":"Test.txt","size":"2","version":"1","mimeType":"text/plain","trashed":false}}';;
   *"drive get --fields="*" -- after") echo '{"file":{"id":"after","name":"Test","mimeType":"application/vnd.google-apps.folder","trashed":false}}';;
   *"drive inventory --parent=after --max=200") echo '{"items":[{"id":"file1","name":"Test.txt","parentId":"after","size":2,"mimeType":"text/plain"}],"truncated":false}';;
   *"drive download file1 "*)
@@ -107,7 +96,7 @@ writeFileSync(join(workspace, "objects.json"), JSON.stringify({ objects: [{
 }] }));
 writeFileSync(join(workspace, "ledger", "inbox.jsonl"), JSON.stringify({
   id: "m1", chat_type: "telegram", chat_id: "150034", date: new Date(Date.now() - 5 * 3600_000).toISOString(),
-  is_out: false, text: "Закончу в пятницу", source: "wazzup:telegram:150034#m1",
+  is_out: false, text: "Закончу в пятницу", source: "direct:telegram:150034#m1",
 }) + "\n");
 
 function setup() {
@@ -118,7 +107,7 @@ function setup() {
   const local = localPilot({ db, workspaceDir: workspace });
   const google = remoteActions({
     env: { PILOT_GOG_BIN: bin, PILOT_GOG_ACCOUNT: "test@example.test", PILOT_GOOGLE_ACTIONS: "1", PATH: process.env.PATH },
-    sendFile: async (_path, caption) => { mail.push(caption); return "123"; },
+    sendFile: async (_path, caption, recipient) => { assert.equal(recipient, OWNER); mail.push(caption); return "123"; },
   });
   const actions = {
     ...local.actions,
@@ -131,7 +120,7 @@ function setup() {
       },
     },
     ...remoteActions({ env, fetch: fake.fetch }),
-    "drive.zip": google["drive.zip"],
+    "drive.zip": google["drive.zip"], "drive.file": google["drive.file"],
     "gmail.send": {
       ...google["gmail.send"],
       execute: async (details) => {
@@ -237,18 +226,14 @@ const actions = {
     how: "личный контакт без входящих, только после подтверждения",
     check: (ctx) => assert.deepEqual(ctx.mail, ["telegram-42-Привет!"]),
   },
-  "wazzup.send": {
-    details: { ...ROUTE, text: "On my way" },
-    how: "сообщение контрагенту: POST /v3/message",
-    check: (ctx) => {
-      const call = one(ctx, "POST /v3/message");
-      assert.equal(call.body.chatId, ROUTE.chatId);
-      assert.equal(call.body.text, "On my way");
-    },
+  "drive.file": {
+    details: { fileId: "file1" }, how: "один файл в чат запросившего",
+    check: ctx => assert.deepEqual(ctx.mail, ["Test.txt"]),
   },
-  "wazzup.connect": {
-    details: {}, how: "переключение приёмника сохраняет подписки",
-    check: (ctx) => assert.deepEqual(one(ctx, "PATCH /v3/webhooks").body.subscriptions, { messagesAndStatuses: true }),
+  "promise.create": {
+    details: { direction: "mine", person: "Иван", title: "За работу", amount: 420, currency: "USD" },
+    how: "личный долг без объекта и конвертации",
+    check: ctx => assert.equal(ctx.questions().items[0].currency, "USD"),
   },
   "gmail.send": {
     details: { to: "owner@example.test", subject: "Test", text: "Hi" }, how: "письмо Gmail с подтверждением провайдера",
@@ -325,11 +310,6 @@ const actions = {
     how: "1 напоминание в реестре",
     check: (ctx) => assert.deepEqual(ctx.rows().map(({ kind }) => kind), ["reminder.create"]),
   },
-  "digest.schedule": {
-    details: { hour: 8, minute: 15 },
-    how: "сводка в 08:15 МСК",
-    check: async (ctx) => assert.deepEqual(await ctx.read("schedule"), { hour: 8, minute: 15, enabled: true, timeZone: "Europe/Moscow" }),
-  },
   "question.update": {
     needs: [["agreement.record", record]],
     details: ctx => {
@@ -338,12 +318,6 @@ const actions = {
     },
     how: "отложить вопрос без переноса обязательства",
     check: ctx => assert.equal(ctx.questions().counts.deferred, 1),
-  },
-  "digest.pause": {
-    needs: [["digest.schedule", { hour: 8, minute: 15 }]],
-    details: {},
-    how: "сводка выключена",
-    check: async (ctx) => assert.equal((await ctx.read("schedule")).enabled, false),
   },
 };
 
@@ -393,20 +367,13 @@ const views = {
   },
   digest: {
     how: "просрочено, ближайшее, без ответа",
-    prepare: (ctx) => approve(ctx, "digest.schedule", { hour: 8, minute: 15 }),
     check: (v) => {
       assert.equal(v.questions.counts.open, 0);
       assert.equal(v.unanswered.length, 1);
     },
   },
-  schedule: {
-    how: "расписание сводки",
-    prepare: (ctx) => approve(ctx, "digest.schedule", { hour: 8, minute: 15 }),
-    check: (v) => assert.equal(v.enabled, true),
-  },
   calendar: { details: { start: START, end: END }, how: "события календаря", check: (v) => assert.equal(v.items[0].id, "meet") },
   singularity: { how: "список задач", check: (v) => assert.equal(v.items[0].id, task.id) },
-  wazzup: { how: "статус каналов и получателя", check: (v) => assert.equal(v.webhookReady, false) },
   gmail: { details: { query: "invoice" }, how: "письма Gmail", check: (v) => assert.equal(v.items[0].id, "mail-1") },
   mailru: { how: "письма Mail.ru", check: (v) => assert.equal(v[0].uid, 17) },
   drive: { details: { folderId: "before", query: "quote" }, how: "файлы Drive", check: (v) => assert.equal(v.items[0].id, "file1") },
